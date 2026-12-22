@@ -65,7 +65,8 @@
   - Added `_dedupe_latest_by_id()` so rerunning an ID replaces it in summaries (never double-counted).
   - Updated `backend/app/agent/prompts.py`: offer a real safe alternative in the user's city when not found (never add without consent, never suggest another city).
   - Documented before/after in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
-  - Added [test_eval_scorer.py](file:///d:/twiggy/backend/tests/test_eval_scorer.py) and ran **tests only** (no live intents run).
+  - Fixed Intent #1 general behavior: code-extracted `min_spice=3` (ignoring negations like `"not spicy"`/`"less spicy"`), `max_eta_minutes` (`in/within N minutes`), enforced on search AND before `add_to_cart`; auto-add + preview + up to 2 alternatives when user asks to order and LLM only listed options (browse-only `"show"`/`"suggest"` adds nothing); no markdown tables.
+  - Added [test_eval_scorer.py](file:///d:/twiggy/backend/tests/test_eval_scorer.py) and [test_agent_phase7_fixes.py](file:///d:/twiggy/backend/tests/test_agent_phase7_fixes.py) and ran **tests only** (no live intents run).
 - **Next Action:** User re-runs eval intents against `twiggy_eval` (or moves to **Phase 6** minimal UI).
 
 ---

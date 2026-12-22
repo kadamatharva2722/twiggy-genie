@@ -16,6 +16,7 @@ from app.agent.constraints import (
     format_unsupported_allergy_reply,
     inject_constraints,
     merge_saved_constraints,
+    wants_to_order,
 )
 from app.agent.llm_client import GroqLLMClient, LLMClient
 from app.agent.mcp_client import (
@@ -32,8 +33,10 @@ from app.models.auth import CreateTokenRequest, UserResponse
 from app.repos import carts as carts_repo
 from app.repos import conversations as conv_repo
 from app.repos import dishes as dishes_repo
+from app.repos import restaurants as restaurants_repo
 from app.repos import tokens as tokens_repo
 from app.services import auth_service
+from app.services.eta import calculate_eta_minutes, haversine_km
 from app.services.guardrails import compute_cart_hash
 
 logger = logging.getLogger(__name__)
@@ -45,7 +48,12 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
 
 
-def _format_preview_message(preview: dict[str, Any], *, expired_refresh: bool = False) -> str:
+def _format_preview_message(
+    preview: dict[str, Any],
+    *,
+    expired_refresh: bool = False,
+    alternatives: list[dict[str, Any]] | None = None,
+) -> str:
     items_txt = ", ".join(
         f"{it['quantity']}x {it['name']} (Rs {it['line_total']})"
         for it in preview.get("items", [])
@@ -57,11 +65,85 @@ def _format_preview_message(preview: dict[str, Any], *, expired_refresh: bool = 
     )
     if preview.get("budget_warning_message"):
         msg += f" Note: {preview['budget_warning_message']}"
+    if alternatives:
+        alt_bits = [
+            f"{a['name']} from {a['restaurant_name']} (Rs {a['price']}, ~{a['eta_minutes']} min)"
+            for a in alternatives[:2]
+        ]
+        msg += " Other safe options: " + "; ".join(alt_bits) + "."
     if preview.get("requires_high_value_confirmation"):
         msg += " This order is above Rs 2000 and will require two confirmations. Reply 'yes' to continue."
     else:
         msg += " Reply 'yes' to place this order."
     return msg
+
+
+async def _check_spice_and_eta_before_add(
+    db: AsyncDatabase,
+    user: UserResponse,
+    call_args: dict[str, Any],
+    saved_constraints: dict[str, Any],
+) -> dict[str, str] | None:
+    """Enforce code-extracted min_spice and max_eta_minutes before calling add_to_cart."""
+    min_spice = saved_constraints.get("min_spice")
+    max_eta = saved_constraints.get("max_eta_minutes")
+    if min_spice is None and max_eta is None:
+        return None
+
+    qty = call_args.get("quantity", 1)
+    if call_args.get("mode") == "set" and qty == 0:
+        return None  # Always allow removing an item
+
+    dish_id = call_args.get("dish_id")
+    if not isinstance(dish_id, str) or not dish_id:
+        return None
+
+    dish = await dishes_repo.get_dish_by_id(db, dish_id)
+    if dish is None:
+        return None  # Let MCP return NOT_FOUND
+
+    if min_spice is not None and int(dish.get("spice_level", 0)) < int(min_spice):
+        return {
+            "code": "INVALID_INPUT",
+            "message": (
+                f"Dish {dish_id} ({dish.get('name')}) has spice level {dish.get('spice_level')}, "
+                f"below the requested minimum spice level {min_spice}. Pick a spicier safe dish."
+            ),
+        }
+
+    if max_eta is not None:
+        rest = await restaurants_repo.get_restaurant_by_id(db, dish["restaurant_id"])
+        if rest is not None:
+            dist_km = haversine_km(user.lat, user.lng, float(rest["lat"]), float(rest["lng"]))
+            eta = calculate_eta_minutes(int(dish["prep_minutes"]), dist_km)
+            if eta > int(max_eta):
+                return {
+                    "code": "INVALID_INPUT",
+                    "message": (
+                        f"Dish {dish_id} ({dish.get('name')}) has ETA ~{eta} min, "
+                        f"above the requested maximum {max_eta} min. Pick a faster safe dish."
+                    ),
+                }
+    return None
+
+
+def _collect_search_candidates(data: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for r in data.get("restaurants", []):
+        if not r.get("is_open"):
+            continue
+        r_name = r.get("name", "")
+        for d in r.get("matching_dishes", []):
+            candidates.append(
+                {
+                    "dish_id": d["dish_id"],
+                    "name": d["name"],
+                    "price": d["price"],
+                    "eta_minutes": d.get("eta_minutes"),
+                    "restaurant_name": r_name,
+                }
+            )
+    return candidates
 
 
 def _make_pending_confirmation(preview: dict[str, Any], cart_hash: str) -> dict[str, Any]:
@@ -126,7 +208,14 @@ async def stream_chat_turn(
     conv_id = str(conv["_id"])
     history: list[dict[str, Any]] = list(conv.get("messages") or [])
     saved_constraints: dict[str, Any] = dict(
-        conv.get("saved_constraints") or {"diet": None, "exclude_allergens": [], "max_total": None}
+        conv.get("saved_constraints")
+        or {
+            "diet": None,
+            "exclude_allergens": [],
+            "max_total": None,
+            "min_spice": None,
+            "max_eta_minutes": None,
+        }
     )
     pending: dict[str, Any] | None = conv.get("pending_confirmation")
 
@@ -319,6 +408,8 @@ async def stream_chat_turn(
             cart_changed_in_turn = False
             previewed_after_change = False
             latest_preview: dict[str, Any] | None = None
+            search_candidates: list[dict[str, Any]] = []
+            auto_alternatives: list[dict[str, Any]] = []
             final_text = ""
 
             for _step in range(settings.MAX_AGENT_STEPS):
@@ -398,6 +489,28 @@ async def stream_chat_turn(
 
                     # Force saved tightened constraints into tool args (model cannot drop them!)
                     call_args = inject_constraints(tc.name, raw_args, saved_constraints)
+
+                    # Code-level pre-add check for extracted min_spice and max_eta_minutes
+                    if tc.name == "add_to_cart":
+                        pre_err = await _check_spice_and_eta_before_add(
+                            db, user, call_args, saved_constraints
+                        )
+                        if pre_err is not None:
+                            yield _sse_event("tool_start", {"call_id": tc.id, "tool": tc.name, "args": call_args})
+                            yield _sse_event(
+                                "tool_end",
+                                {"call_id": tc.id, "tool": tc.name, "status": "error", "error_code": pre_err["code"], "duration_ms": 0, "summary": pre_err["message"]},
+                            )
+                            llm_messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": json.dumps({"error": pre_err}),
+                                }
+                            )
+                            continue
+
                     yield _sse_event("tool_start", {"call_id": tc.id, "tool": tc.name, "args": call_args})
 
                     mcp_res = await session.call_tool(tc.name, call_args)
@@ -421,6 +534,9 @@ async def stream_chat_turn(
                         summary = "ok"
                         if tc.name == "search_restaurants":
                             summary = f"{len(parsed.get('restaurants', []))} restaurant(s)"
+                            new_cands = _collect_search_candidates(parsed)
+                            if new_cands:
+                                search_candidates = new_cands
                         elif tc.name == "get_menu":
                             summary = f"{len(parsed.get('dishes', []))} dish(es)"
                         elif tc.name == "add_to_cart":
@@ -453,6 +569,40 @@ async def stream_chat_turn(
                             }
                         )
 
+            # General order-vs-browse behavior: if user explicitly asked to ORDER
+            # and gave enough to search by, but the model only listed options without adding,
+            # pick the best safe match from search results, add it, and mention up to 2 alternatives.
+            if (
+                not cart_changed_in_turn
+                and wants_to_order(message)
+                and search_candidates
+                and (await _compute_live_cart_hash(db, user.id)) is None
+            ):
+                picked = search_candidates[0]
+                auto_args = inject_constraints(
+                    "add_to_cart", {"dish_id": picked["dish_id"]}, saved_constraints
+                )
+                pre_err = await _check_spice_and_eta_before_add(
+                    db, user, auto_args, saved_constraints
+                )
+                if pre_err is None:
+                    tool_calls += 1
+                    t0 = time.monotonic()
+                    yield _sse_event("tool_start", {"call_id": "tc_auto_add", "tool": "add_to_cart", "args": auto_args})
+                    a_res = await session.call_tool("add_to_cart", auto_args)
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    a_data = parse_mcp_result(a_res)
+                    if a_res.is_error:
+                        yield _sse_event("tool_end", {"call_id": "tc_auto_add", "tool": "add_to_cart", "status": "error", "error_code": a_data.get("code"), "duration_ms": dur_ms, "summary": a_data.get("message", "")})
+                    else:
+                        cart_changed_in_turn = True
+                        previewed_after_change = False
+                        auto_alternatives = [
+                            c for c in search_candidates[1:] if c["dish_id"] != picked["dish_id"]
+                        ][:2]
+                        yield _sse_event("tool_end", {"call_id": "tc_auto_add", "tool": "add_to_cart", "status": "ok", "error_code": None, "duration_ms": dur_ms, "summary": f"total Rs {a_data.get('total', 0)}"})
+                        yield _sse_event("cart", a_data)
+
             # Run preview_order ONCE at the end of a turn that changed the cart
             # (unless the model already ran preview_order after the last add_to_cart).
             if cart_changed_in_turn and not previewed_after_change:
@@ -478,7 +628,9 @@ async def stream_chat_turn(
                 live_hash = await _compute_live_cart_hash(db, user.id)
                 if live_hash is not None:
                     pending = _make_pending_confirmation(latest_preview, live_hash)
-                    reply = _format_preview_message(latest_preview)
+                    reply = _format_preview_message(
+                        latest_preview, alternatives=auto_alternatives or None
+                    )
                 else:
                     reply = final_text or "Your cart is currently empty."
             else:

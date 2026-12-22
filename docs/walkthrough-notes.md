@@ -37,3 +37,13 @@ Notes of real bugs, test failures, and edge cases discovered during development 
 
 ### 4. Small agent prompt improvement
 - Updated `backend/app/agent/prompts.py` so when an item or restaurant is not found, Genie searches for and offers a real safe alternative from tool results in the user's city (without adding it unconfirmed and without suggesting another city).
+
+### 5. Intent #1 — `expected_non_empty_cart_and_preview` & weak `min_spice=2`
+- **Before:** On a satisfiable request to **order** something spicy under Rs 300 in 30 minutes, the LLM searched with `min_spice=2` (too weak for `"spicy"`), output a markdown table of options, and never called `add_to_cart` — leaving the cart empty with no preview.
+- **After (general, code-enforced — not sentence-specific):**
+  1. `backend/app/agent/constraints.py`: deterministically extracts `min_spice=3` for `"spicy"`/`"teekha"`/`"fiery"` (never for `"not spicy"`, `"less spicy"`, `"mild"`, etc.), `max_eta_minutes` for `"in/within/under N minutes"`, and `wants_to_order()` separating order intent from browse-only (`"show"`, `"suggest"`, `"recommend"`, `"list"`).
+  2. `inject_constraints()` forces `min_spice` & `max_eta` into `search_restaurants` (and `min_spice` into `get_menu`).
+  3. `_check_spice_and_eta_before_add()` in `backend/app/agent/loop.py` enforces both before any `add_to_cart` call (never blocks removals).
+  4. When the user explicitly asks to **order** and `search_restaurants` returned safe matches but the LLM didn't add anything, code picks the best safe match, calls `add_to_cart` + `preview_order` once, and briefly mentions up to 2 alternatives (never placing without `"yes"`, never auto-adding on browse-only requests or empty matches).
+  5. `prompts.py` forbids markdown tables and instructs stating which condition couldn't be met when nothing matches.
+  6. Covered by fake-LLM tests in `backend/tests/test_agent_phase7_fixes.py`.

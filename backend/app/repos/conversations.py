@@ -22,6 +22,8 @@ async def create_conversation(
             "diet": None,
             "exclude_allergens": [],
             "max_total": None,
+            "min_spice": None,
+            "max_eta_minutes": None,
         },
         "pending_confirmation": None,
         "created_at": now,
