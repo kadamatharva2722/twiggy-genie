@@ -651,7 +651,7 @@ Error response envelope (**Proposed** uniform shape):
 | `GET` | `/api/conversations/{conversation_id}` | Cookie | — | `200 {conversation}` | `UNAUTHENTICATED`, `NOT_FOUND` |
 | `DELETE` | `/api/conversations/{conversation_id}` | Cookie | — | `200 {ok: true}` | `UNAUTHENTICATED`, `NOT_FOUND` |
 | `GET` | `/api/usual` (**Proposed**, G2) | Cookie | — | `200 {usual_orders: [...]}` | `UNAUTHENTICATED` |
-| `POST` | `/api/eval/token` | Public (RL) | `{diet, allergens?, city, budget?}` | `200 {token}` | `422` (`INVALID_INPUT` / validation), `RATE_LIMITED` |
+| `POST` | `/api/eval/token` | Public (RL) | `{diet, allergens?, city, budget?}` (unknown fields ignored) | `200 {token}` | `422` (`INVALID_INPUT` / validation), `RATE_LIMITED` |
 | `GET` | `/api/health` | Public | — | `200 {status: "ok", db: "ok"}` or `503 {status: "degraded", db: "error"}` | — |
 
 *(RL) = rate-limited endpoint per `A8`.*
@@ -1019,7 +1019,7 @@ elapsed = (now_utc - order.placed_at_utc).total_seconds() * settings.SIM_SPEED
 | `GROQ_PRIMARY_MODEL` | Yes (chat/eval) | — | Primary Groq model name (no hardcoded model). |
 | `GROQ_FALLBACK_MODELS` | No | `""` | Comma-separated fallback Groq model names on `429`. |
 | `CHECK_OPENING_HOURS` | No | `false` | Enforce opening-hours window in addition to `is_open`. |
-| `SIM_SPEED` | No | `1.0` | Order lifecycle time multiplier (`10.0` useful for demos). |
+| `SIM_SPEED` | No | `1.0` | Order lifecycle time multiplier (must be `> 0`; higher = faster; `0` or negative rejected). |
 | `APP_ENV` | No | `development` | `development \| production \| test`. |
 | `COOKIE_SECURE` | No | `true` in prod | `Secure` flag on session cookie. |
 | `CORS_ORIGINS` | No | `http://localhost:5173` | Allowed origins for local Vite dev. |

@@ -141,7 +141,7 @@ class ProfileUpdateRequest(BaseModel):
 
 
 class EvalTokenRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     diet: str
     allergens: list[str] = Field(default_factory=list)

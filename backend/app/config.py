@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve the project-root .env relative to this file (backend/app/config.py -> repo root/.env)
@@ -109,6 +110,15 @@ class Settings(BaseSettings):
     RATE_LIMIT_SIGNUP_PER_MIN: int = 10
     RATE_LIMIT_EVAL_PER_MIN: int = 60
     RATE_LIMIT_CHAT_PER_MIN: int = 20
+
+    @field_validator("SIM_SPEED")
+    @classmethod
+    def _validate_sim_speed(cls, v: float) -> float:
+        import math
+
+        if isinstance(v, bool) or not math.isfinite(v) or v <= 0:
+            raise ValueError("SIM_SPEED must be a finite number greater than 0")
+        return float(v)
 
     @property
     def cookie_secure_effective(self) -> bool:

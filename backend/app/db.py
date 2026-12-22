@@ -119,6 +119,9 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await db["orders"].create_index(
         [("user_id", ASCENDING), ("placed_at", DESCENDING)], name="idx_orders_user_placed"
     )
+    await db["orders"].create_index(
+        [("confirmation_id", ASCENDING)], unique=True, name="uniq_orders_confirmation_id"
+    )
 
     # conversations
     await db["conversations"].create_index(

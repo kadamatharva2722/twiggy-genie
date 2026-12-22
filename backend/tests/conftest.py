@@ -44,10 +44,9 @@ async def test_db() -> AsyncIterator[AsyncDatabase]:
     # Double-check runtime db name before touching any collection
     assert db.name != settings.MONGODB_DB_NAME, "Safety abort: connected to main DB!"
 
-    # Clean mutable user/token/tx collections in the dedicated TEST database only
-    await db["users"].delete_many({})
-    await db["tokens"].delete_many({})
-    await db["_tx_probe"].delete_many({})
+    # Clean mutable user/token/cart/confirmation/order/tx collections in TEST database only
+    for col in ("users", "tokens", "carts", "confirmations", "orders", "_tx_probe"):
+        await db[col].delete_many({})
 
     await seed_database(db)
     try:
@@ -55,9 +54,8 @@ async def test_db() -> AsyncIterator[AsyncDatabase]:
     finally:
         # Clean mutable test collections on teardown (still strictly inside test_db)
         if db.name != settings.MONGODB_DB_NAME:
-            await db["users"].delete_many({})
-            await db["tokens"].delete_many({})
-            await db["_tx_probe"].delete_many({})
+            for col in ("users", "tokens", "carts", "confirmations", "orders", "_tx_probe"):
+                await db[col].delete_many({})
         await db_module.close_db()
 
 

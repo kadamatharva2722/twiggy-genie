@@ -316,12 +316,28 @@ async def test_unknown_fields_cannot_set_protected_fields(
         res = await async_client.patch("/api/profile", json=extra)
         assert res.status_code == 422, f"Expected 422 for profile extra field {extra}"
 
-    # Eval token also rejects protected fields
+    # Eval token must IGNORE unknown fields (never apply them) and return 200
     res_eval = await async_client.post(
         "/api/eval/token",
-        json={"diet": "veg", "city": "Pune", "user_id": "u_other", "lat": 1.0},
+        json={
+            "diet": "veg",
+            "city": "Pune",
+            "user_id": "u_other",
+            "is_eval": False,
+            "lat": 1.0,
+            "lng": 2.0,
+            "password_hash": "$argon2id$fake",
+        },
     )
-    assert res_eval.status_code == 422
+    assert res_eval.status_code == 200
+    tok = res_eval.json()["token"]
+    prof_res = await async_client.get("/api/profile", headers={"Authorization": f"Bearer {tok}"})
+    assert prof_res.status_code == 200
+    prof = prof_res.json()["user"]
+    assert prof["id"] != "u_other"
+    assert prof["is_eval"] is True
+    assert prof["lat"] != 1.0
+    assert prof["lng"] != 2.0
 
 
 @pytest.mark.asyncio
@@ -350,11 +366,18 @@ async def test_validation_error_never_echoes_password_or_token(
     assert res2.status_code == 422
     assert short_pw not in res2.text
 
-    # Unknown field containing a secret token string must not echo either
+    # Unknown field containing a secret token string on strict signup must not echo either
     secret_tok = "tok_live_SECRET_VALUE_DO_NOT_ECHO"
     res3 = await async_client.post(
-        "/api/eval/token",
-        json={"diet": "veg", "city": "Pune", "token": secret_tok},
+        "/api/auth/signup",
+        json={
+            "name": "Bad",
+            "email": "bad2@example.com",
+            "password": "SafePassword123!",
+            "city": "Pune",
+            "diet": "veg",
+            "token": secret_tok,
+        },
     )
     assert res3.status_code == 422
     assert secret_tok not in res3.text

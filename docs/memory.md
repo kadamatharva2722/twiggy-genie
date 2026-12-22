@@ -37,6 +37,8 @@
 | 2026-12-22 | **2-day deadline scope** | Keep M1–M6, deploy, README, `ARCHITECTURE.md`; cut bonus (`B1`–`B3`), G2, G3, and extra visual polish. |
 | 2026-12-22 | **Eval user contract & validation hardening** | Full profile (placeholder email, city centre `lat`/`lng`, default address, `diet`, `allergens`, optional `budget=500`), `password_hash=None` (no password login), case/space-insensitive canonicalization, unknown city/diet/allergen -> `422`, `extra="forbid"` rejects `user_id`/`is_eval`/`lat`/`lng`/`password_hash`, validation errors never echo secrets, `expires_at` always checked in code, rate-limit eval (≥ 60/min), login, and signup. |
 | 2026-12-22 | **Phase 1 pinned packages added** | Added `pymongo==4.20.3`, `argon2-cffi==25.1.0`, `pytest-asyncio==1.5.0` (no `motor`). |
+| 2026-12-22 | **Eval token ignores unknown fields; signup/profile stay strict** | `EvalTokenRequest` uses `extra="ignore"` (never applies extra fields); `SignupRequest`, `LoginRequest`, `ProfileUpdateRequest` keep `extra="forbid"`. |
+| 2026-12-22 | **Phase 2 commerce & guardrail rules finalized** | `SIM_SPEED > 0` enforced (higher = faster); failed `replace_cart=true` leaves old cart intact; cart constraints tighten diet/allergens even on rejected adds, newer explicit `max_total` replaces old one, reset on empty/order; concurrent `place_order` losers always get `CONFIRMATION_INVALID` (no 500); profile/price change after preview forces new preview (newly added allergy returns `ALLERGEN_BLOCKED`); threshold uses `HIGH_VALUE_THRESHOLD`; `get_menu` works on closed restaurants marked closed; finfish kept separate from shellfish; `open_only=true` default. |
 
 ---
 
@@ -51,27 +53,23 @@
 ---
 
 ## 4. Current Status
-- **Current Phase:** Phase 1 (Data & Auth) Complete
+- **Current Phase:** Phase 2 (Commerce & Guardrails) Complete
 - **Done:**
-  - Updated planning docs (`ARCHITECTURE.md`, `prd.md`, `rules.md`, `phases.md` revised to 2-day plan, `memory.md`).
-  - Installed & pinned `pymongo==4.20.3`, `argon2-cffi==25.1.0`, `pytest-asyncio==1.5.0` (`motor` absent).
-  - Implemented `errors.py` (secret-free `422` validation handler), `db.py` (PyMongo `AsyncMongoClient`, `tz_aware=True`, `ensure_indexes`), updated `config.py` (canonical cities/diets/allergens + normalizers, `RATE_LIMIT_EVAL_PER_MIN=60`, `RATE_LIMIT_SIGNUP_PER_MIN=10`), `security.py` (Argon2id + SHA-256 tokens + cookies), `rate_limit.py`.
-  - Updated `GET /api/health` to ping DB and return `{"status":"ok","db":"ok"}` (200) or `{"status":"degraded","db":"error"}` (503).
-  - Built idempotent `backend/scripts/seed.py` (data from `backend/data/`, preserves `R001`.. / `D0001`.., computes city centres, creates indexes). Ran twice on `db=twiggy`: `restaurants=120, dishes=3000, cities=6` each time.
-  - Built auth/profile/eval API: `signup`, `login`, `logout`, `me`, MCP token CRUD, `GET`/`PATCH /api/profile`, `POST /api/eval/token`.
-  - Added `tests/conftest.py` (dedicated `TEST_DB_NAME` defaulting to `<MONGODB_DB_NAME>_test`; hard-aborts if equal to main DB) and `tests/test_phase1.py`.
-  - Verified on live local `rs0`: `pytest -v` -> **`12 passed in 14.21s`** (including transaction commit/abort, seed idempotency, Argon2, expired token pre-TTL rejection, cross-user `NOT_FOUND`, eval token with/without budget & no password login, unknown field `422`, no secret echo, rate limits eval 60/min + login + signup).
-  - Did NOT start Phase 2, frontend, Git repo, or cloud resources.
-- **Next Action:** Wait for user approval to begin **Phase 2** (commerce API, guardrails, atomic confirmation, simulator).
+  - Phase 0, Phase 1 (including `POST /api/eval/token` `extra="ignore"` fix), and Phase 2 complete.
+  - Added `models/{catalog,cart,order}.py` (`StrictInt` on `quantity`/`max_total` so booleans are rejected), `repos/{restaurants,dishes,carts,confirmations,orders}.py` (`NO_DESCRIPTION_PROJECTION = {"description": 0}` on every restaurant query; unique index on `orders.confirmation_id`).
+  - Added `services/{eta,guardrails,catalog_service,cart_service,order_service}.py` (single `enforce_guardrails` used at `add`, `preview`, `place`; finfish name regex; `SIM_SPEED > 0` validator; atomic tx with `WriteConflict`/`DuplicateKeyError` mapped to `CONFIRMATION_INVALID`; `HIGH_VALUE_THRESHOLD` non-consumption; `profile_hash` + live `cart_hash` price check; on-read simulator `30/60/180/360s * SIM_SPEED`; cancel gate).
+  - Mounted thin routers `api/{catalog,cart,orders}.py` in `main.py`; extended `conftest.py` cleanup strictly on `TEST_DB_NAME`.
+  - Fixed bug caught by test: switched `quantity` and `max_total` in `models/cart.py` to `StrictInt` so JSON `true` is rejected instead of coerced to `1`.
+  - Verified full suite: `pytest -v` -> **`48 passed in 19.55s`**.
+  - Did NOT start Phase 3 (MCP server).
+- **Next Action:** Wait for user approval to begin **Phase 3** (remote MCP server at `/mcp`, 8 typed tools, official MCP Python SDK).
 
 ---
 
 ## 5. Open Questions (Remaining)
-1. **Fish allergy keyword list:** Confirm the proposed finfish keyword regex in `ARCHITECTURE.md` §9 (prawn/shrimp kept under `shellfish`).
-2. **Hosted deployment target:** Which host/DB to use when we reach Phase 8 (e.g., Render/Railway + Atlas/hosted MongoDB replica set).
-3. **Groq model names:** Primary & fallback model IDs enabled on your Groq free plan (for Phase 5 `.env`).
-4. **Eval mode:** Confirm whether `eval/run_eval.py` drives the Genie agent loop, direct MCP via LLM, or both.
-5. **`search_restaurants` default `open_only`:** Hide closed restaurants by default (`open_only=true`) or return flagged `is_open: false`?
+1. **Hosted deployment target:** Which host/DB to use when we reach Phase 8 (e.g., Render/Railway + Atlas/hosted MongoDB replica set).
+2. **Groq model names:** Primary & fallback model IDs enabled on your Groq free plan (for Phase 5 `.env`).
+3. **Eval mode:** Confirm whether `eval/run_eval.py` drives the Genie agent loop, direct MCP via LLM, or both.
 
 ---
 
