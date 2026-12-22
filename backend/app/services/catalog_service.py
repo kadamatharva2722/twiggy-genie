@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from pymongo.asynchronous.database import AsyncDatabase
@@ -97,6 +98,13 @@ async def search_restaurants(
         raise AppError(ErrorCode.INVALID_INPUT, "max_price must be positive.", 400)
     if max_eta is not None and max_eta <= 0:
         raise AppError(ErrorCode.INVALID_INPUT, "max_eta must be positive.", 400)
+    if min_rating is not None and (
+        isinstance(min_rating, bool)
+        or not math.isfinite(min_rating)
+        or min_rating < 0
+        or min_rating > 5
+    ):
+        raise AppError(ErrorCode.INVALID_INPUT, "min_rating must be a finite number between 0 and 5.", 400)
     _validate_spice_range(min_spice, max_spice)
 
     clean_diet = validate_optional_diet(diet)

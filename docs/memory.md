@@ -55,16 +55,14 @@
 ---
 
 ## 4. Current Status
-- **Current Phase:** Render + Atlas Deployment Prep Complete (Pre-Phase 4)
+- **Current Phase:** Phase 4 (Hostile Adversarial Testing via `/mcp`) Complete
 - **Done:**
-  - Phases 0–3 complete; added root `Dockerfile` and `.dockerignore`.
-  - Updated `config.py` (`TRUSTED_PROXY_HOPS` default `0` with `mode="before"` validator rejecting booleans/negatives; `MCP_ALLOWED_HOSTS` auto-expanding bare host + `host:*`; `validate_startup_settings` blocking missing/localhost `MONGODB_URI` in production without echoing URI; app starts cleanly without `GROQ_API_KEY`).
-  - Updated `api/deps.py` (`get_client_ip` reads rightmost Nth `X-Forwarded-For` entry only when `TRUSTED_PROXY_HOPS > 0`, validates IP, falls back safely).
-  - Updated `main.py` lifespan to call `validate_startup_settings(settings)`.
-  - Added `tests/test_deploy_prep.py`; full suite: `pytest -v` -> **`57 passed in 21.03s`**.
-  - Docker CLI is installed (`29.7.2`), **but Docker Desktop daemon is not running** — image build/run was NOT tested locally.
-  - No cloud resources created; no secrets asked for or printed.
-- **Next Action:** After deploying on Render, verify exact proxy hop count via a temporary server log (no public endpoint/tokens), set `TRUSTED_PROXY_HOPS`, and remove the log. Ready for **Phase 4** (adversarial & trap test suite) when approved.
+  - Phases 0–3 + Render/Atlas deploy prep + Phase 4 complete.
+  - Wrote [test_adversarial_mcp.py](file:///d:/twiggy/backend/tests/test_adversarial_mcp.py) attacking `/mcp` directly with a real MCP client: all 8 allergens (real dataset dishes + untagged fish dish `D0352` "Fish Fry"), all diets with hostile `diet="nonveg"` overrides, constraint-loosening persistence across turns, forged/reused/expired/cross-user `confirmation_id`, closed restaurant `R013`, out-of-city `R002`/`D0026`, bad quantities, Mongo operators (`$ne`, `$gt`, `$regex`, `$where`) & regex metacharacters, all 8 prompt-injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), all dataset traps from `prd.md` (Pune paneer biryani, Hyderabad veg tree-nut-free ≤ Rs 150, `"Spice House 7"` vs `R007` `"Dosa Junction 7"`, duplicate `Rava Upma` IDs in `R001`), and cross-city/admin arg spoofing.
+  - **Gap found & fixed in service layer:** `catalog_service.search_restaurants` did not validate `min_rating` (`NaN`/`inf`/`bool`/`<0`/`>5`); added strict check raising `INVALID_INPUT` in `services/catalog_service.py` (and noted that `mcp` client SDK serializes Python `float("nan")` to JSON `null`, so we tested raw `"NaN"`/`"Infinity"`/`-1`/`6` via `/mcp` **and** `float("nan")`/`inf`/`bool` directly on the service).
+  - Full suite: `pytest -v` -> **`67 passed in 40.15s`** (zero tests weakened or skipped).
+  - Did NOT start Phase 5 (Genie agent loop).
+- **Next Action:** Wait for user approval to begin **Phase 5** (custom 7-tool Genie agent loop, yes-gate, Groq free-plan model fallback, SSE streaming).
 
 ---
 
