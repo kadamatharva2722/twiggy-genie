@@ -141,6 +141,7 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool | None = None
     CORS_ORIGINS: str = "http://localhost:5173"
     PUBLIC_BASE_URL: str = "http://localhost:8000"
+    MCP_SERVER_URL: str = "http://127.0.0.1:8000/mcp"
     MCP_ALLOWED_HOSTS: str = "127.0.0.1,localhost,[::1]"
     TRUSTED_PROXY_HOPS: int = 0
 

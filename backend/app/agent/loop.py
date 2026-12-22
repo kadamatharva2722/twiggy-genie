@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+from typing import Any
+
+from pymongo.asynchronous.database import AsyncDatabase
+
+from app.agent.confirm import is_clear_yes
+from app.agent.constraints import (
+    clear_saved_budget,
+    extract_constraints,
+    format_unsupported_allergy_reply,
+    inject_constraints,
+    merge_saved_constraints,
+)
+from app.agent.llm_client import GroqLLMClient, LLMClient
+from app.agent.mcp_client import (
+    AGENT_ALLOWED_TOOL_SET,
+    compact_tool_result,
+    open_mcp_session,
+    parse_mcp_result,
+    to_openai_tool_schemas,
+)
+from app.agent.prompts import build_system_prompt
+from app.config import get_settings
+from app.errors import AppError, ErrorCode
+from app.models.auth import CreateTokenRequest, UserResponse
+from app.repos import carts as carts_repo
+from app.repos import conversations as conv_repo
+from app.repos import dishes as dishes_repo
+from app.repos import tokens as tokens_repo
+from app.services import auth_service
+from app.services.guardrails import compute_cart_hash
+
+logger = logging.getLogger(__name__)
+
+MAX_HISTORY_MESSAGES = 8
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+
+def _format_preview_message(preview: dict[str, Any], *, expired_refresh: bool = False) -> str:
+    items_txt = ", ".join(
+        f"{it['quantity']}x {it['name']} (Rs {it['line_total']})"
+        for it in preview.get("items", [])
+    )
+    prefix = "Your previous preview expired, so I created a fresh preview: " if expired_refresh else "Here is your order preview: "
+    msg = (
+        f"{prefix}{items_txt} from {preview['restaurant_name']}. "
+        f"Total Rs {preview['total']}, ETA ~{preview['eta_minutes']} min."
+    )
+    if preview.get("budget_warning_message"):
+        msg += f" Note: {preview['budget_warning_message']}"
+    if preview.get("requires_high_value_confirmation"):
+        msg += " This order is above Rs 2000 and will require two confirmations. Reply 'yes' to continue."
+    else:
+        msg += " Reply 'yes' to place this order."
+    return msg
+
+
+def _make_pending_confirmation(preview: dict[str, Any], cart_hash: str) -> dict[str, Any]:
+    expires_raw = preview["expires_at"]
+    if isinstance(expires_raw, str):
+        expires_at = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+    else:
+        expires_at = expires_raw
+    return {
+        "confirmation_id": preview["confirmation_id"],
+        "cart_hash": cart_hash,
+        "total": int(preview["total"]),
+        "expires_at": expires_at,
+        "requires_high_value": bool(preview.get("requires_high_value_confirmation", False)),
+        "high_value_step": 0,
+    }
+
+
+async def _compute_live_cart_hash(db: AsyncDatabase, user_id: str) -> str | None:
+    cart = await carts_repo.get_cart_by_user(db, user_id)
+    if cart is None or not cart.get("items") or not cart.get("restaurant_id"):
+        return None
+    qty_map = {it["dish_id"]: int(it["quantity"]) for it in cart["items"]}
+    dishes_map = await dishes_repo.get_dishes_by_ids(db, list(qty_map.keys()))
+    if len(dishes_map) != len(qty_map):
+        return None
+    dishes_with_qty = [(dishes_map[did], q) for did, q in qty_map.items()]
+    return compute_cart_hash(str(cart["restaurant_id"]), dishes_with_qty)
+
+
+def _trim_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    trimmed: list[dict[str, Any]] = []
+    for m in messages[-MAX_HISTORY_MESSAGES:]:
+        if m.get("role") in {"user", "assistant"} and isinstance(m.get("content"), str):
+            trimmed.append({"role": m["role"], "content": m["content"][:500]})
+    return trimmed
+
+
+async def stream_chat_turn(
+    db: AsyncDatabase,
+    user: UserResponse,
+    *,
+    message: str,
+    conversation_id: str | None = None,
+    llm_client: LLMClient | None = None,
+    mcp_url: str | None = None,
+) -> AsyncIterator[str]:
+    """Execute one Genie turn over SSE using a real per-user 'mcp' token and 7-tool allowlist."""
+    settings = get_settings()
+    start_time = time.monotonic()
+    target_mcp_url = mcp_url or settings.MCP_SERVER_URL
+    llm = llm_client or GroqLLMClient()
+
+    # Load or create conversation (strictly scoped to current user!)
+    if conversation_id is not None:
+        conv = await conv_repo.get_conversation_for_user(db, user.id, conversation_id)
+        if conv is None:
+            raise AppError(ErrorCode.NOT_FOUND, "Conversation not found.", 404)
+    else:
+        conv = await conv_repo.create_conversation(db, user.id, title=message)
+
+    conv_id = str(conv["_id"])
+    history: list[dict[str, Any]] = list(conv.get("messages") or [])
+    saved_constraints: dict[str, Any] = dict(
+        conv.get("saved_constraints") or {"diet": None, "exclude_allergens": [], "max_total": None}
+    )
+    pending: dict[str, Any] | None = conv.get("pending_confirmation")
+
+    # Metrics for the 'done' event (used by evals)
+    model_used = ""
+    model_calls = 0
+    tool_calls = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    fallback_count = 0
+
+    def _done_event() -> str:
+        latency_ms = int((time.monotonic() - start_time) * 1000)
+        return _sse_event(
+            "done",
+            {
+                "conversation_id": conv_id,
+                "model": model_used,
+                "model_calls": model_calls,
+                "tool_calls": tool_calls,
+                "tokens": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+                "latency_ms": latency_ms,
+                "fallback_count": fallback_count,
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    history.append({"role": "user", "content": message, "created_at": now})
+
+    # Issue a short-lived 'mcp' bearer token strictly for this turn; revoked in finally.
+    raw_mcp_token, mcp_token_info = await auth_service.create_mcp_token(
+        db,
+        user.id,
+        CreateTokenRequest(label="Genie chat turn"),
+    )
+
+    try:
+        # ------------------------------------------------------------------
+        # Path A: User replied with a clear YES to a pending preview from an
+        # EARLIER turn (valid ONLY for the very next user message).
+        # ------------------------------------------------------------------
+        if pending is not None and is_clear_yes(message):
+            live_hash = await _compute_live_cart_hash(db, user.id)
+            if live_hash is None or live_hash != pending.get("cart_hash"):
+                # Cart changed outside this conversation (or emptied) — cancel the yes!
+                pending = None
+                async with open_mcp_session(target_mcp_url, raw_mcp_token) as session:
+                    if live_hash is None:
+                        reply = (
+                            "Your cart is empty or changed since the preview, so I did not place "
+                            "an order. What would you like to order?"
+                        )
+                    else:
+                        tool_calls += 1
+                        yield _sse_event("tool_start", {"call_id": "tc_refresh", "tool": "preview_order", "args": {}})
+                        p_res = await session.call_tool("preview_order", {})
+                        p_data = parse_mcp_result(p_res)
+                        if p_res.is_error:
+                            yield _sse_event("tool_end", {"call_id": "tc_refresh", "tool": "preview_order", "status": "error", "error_code": p_data.get("code"), "summary": p_data.get("message", "")})
+                            reply = f"Your cart changed and could not be previewed: {p_data.get('message', 'Error')}"
+                        else:
+                            new_hash = await _compute_live_cart_hash(db, user.id)
+                            pending = _make_pending_confirmation(p_data, new_hash or "")
+                            yield _sse_event("tool_end", {"call_id": "tc_refresh", "tool": "preview_order", "status": "ok", "error_code": None, "summary": f"Rs {p_data['total']}"})
+                            yield _sse_event("preview", p_data)
+                            reply = (
+                                "Your cart changed since the last preview, so I did not place the order. "
+                                + _format_preview_message(p_data)
+                            )
+                history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+                await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=pending)
+                yield _sse_event("token", {"text": reply})
+                yield _done_event()
+                return
+
+            # Check expiry in code (never order automatically on expired preview!)
+            expires_at = pending["expires_at"]
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at <= now:
+                async with open_mcp_session(target_mcp_url, raw_mcp_token) as session:
+                    tool_calls += 1
+                    yield _sse_event("tool_start", {"call_id": "tc_repreview", "tool": "preview_order", "args": {}})
+                    p_res = await session.call_tool("preview_order", {})
+                    p_data = parse_mcp_result(p_res)
+                    if p_res.is_error:
+                        pending = None
+                        yield _sse_event("tool_end", {"call_id": "tc_repreview", "tool": "preview_order", "status": "error", "error_code": p_data.get("code"), "summary": p_data.get("message", "")})
+                        reply = f"Your previous preview expired and could not be refreshed: {p_data.get('message', '')}"
+                    else:
+                        new_hash = await _compute_live_cart_hash(db, user.id)
+                        pending = _make_pending_confirmation(p_data, new_hash or "")
+                        yield _sse_event("tool_end", {"call_id": "tc_repreview", "tool": "preview_order", "status": "ok", "error_code": None, "summary": f"Rs {p_data['total']}"})
+                        yield _sse_event("preview", p_data)
+                        reply = _format_preview_message(p_data, expired_refresh=True)
+                history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+                await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=pending)
+                yield _sse_event("token", {"text": reply})
+                yield _done_event()
+                return
+
+            # Second confirmation gate strictly above HIGH_VALUE_THRESHOLD
+            if pending.get("requires_high_value") and pending.get("high_value_step", 0) == 0:
+                pending = dict(pending)
+                pending["high_value_step"] = 1
+                reply = (
+                    f"This order is Rs {pending['total']}, which is above Rs {settings.HIGH_VALUE_THRESHOLD}. "
+                    "Please reply 'yes' a second time to confirm placing it."
+                )
+                history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+                await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=pending)
+                yield _sse_event("token", {"text": reply})
+                yield _done_event()
+                return
+
+            # Confirmed! Backend code (NEVER the model) invokes place_order via /mcp.
+            confirm_hv = bool(pending.get("requires_high_value", False))
+            cid = str(pending["confirmation_id"])
+            async with open_mcp_session(target_mcp_url, raw_mcp_token) as session:
+                tool_calls += 1
+                t0 = time.monotonic()
+                yield _sse_event(
+                    "tool_start",
+                    {"call_id": "tc_place", "tool": "place_order", "args": {"confirmation_id": cid, "confirm_high_value": confirm_hv}},
+                )
+                po_res = await session.call_tool(
+                    "place_order",
+                    {"confirmation_id": cid, "confirm_high_value": confirm_hv},
+                )
+                po_data = parse_mcp_result(po_res)
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                pending = None
+                if po_res.is_error:
+                    yield _sse_event(
+                        "tool_end",
+                        {"call_id": "tc_place", "tool": "place_order", "status": "error", "error_code": po_data.get("code"), "duration_ms": dur_ms, "summary": po_data.get("message", "")},
+                    )
+                    reply = f"I could not place the order ({po_data.get('code')}): {po_data.get('message', '')}"
+                else:
+                    # Keep diet & allergens for the conversation; clear saved budget after order!
+                    saved_constraints = clear_saved_budget(saved_constraints)
+                    yield _sse_event(
+                        "tool_end",
+                        {"call_id": "tc_place", "tool": "place_order", "status": "ok", "error_code": None, "duration_ms": dur_ms, "summary": po_data["order_id"]},
+                    )
+                    yield _sse_event("order", {"order": po_data})
+                    yield _sse_event("cart", {"is_empty": True, "items": [], "total": 0})
+                    reply = (
+                        f"Order placed! ID: {po_data['order_id']} from {po_data['restaurant_name']} "
+                        f"for Rs {po_data['total']} (status: {po_data['status']}, ETA ~{po_data['eta_minutes']} min)."
+                    )
+
+            history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+            await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=None)
+            yield _sse_event("token", {"text": reply})
+            yield _done_event()
+            return
+
+        # ------------------------------------------------------------------
+        # Path B: Any other message (including "no" or "yes but make it two")
+        # immediately cancels any pending preview.
+        # ------------------------------------------------------------------
+        pending = None
+
+        extracted = extract_constraints(message)
+        if extracted.unsupported_allergies:
+            reply = format_unsupported_allergy_reply(extracted.unsupported_allergies)
+            history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+            await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=None)
+            yield _sse_event("token", {"text": reply})
+            yield _done_event()
+            return
+
+        saved_constraints = merge_saved_constraints(saved_constraints, extracted)
+
+        # Open MCP session and expose ONLY the 7 allowed tools to the LLM (never place_order).
+        async with open_mcp_session(target_mcp_url, raw_mcp_token) as session:
+            tools_resp = await session.list_tools()
+            llm_tools = to_openai_tool_schemas(tools_resp.tools)
+
+            llm_messages: list[dict[str, Any]] = [
+                {"role": "system", "content": build_system_prompt(user, saved_constraints)},
+                *_trim_history(history),
+            ]
+
+            cart_changed_in_turn = False
+            previewed_after_change = False
+            latest_preview: dict[str, Any] | None = None
+            final_text = ""
+
+            for _step in range(settings.MAX_AGENT_STEPS):
+                try:
+                    llm_resp = await llm.complete(messages=llm_messages, tools=llm_tools)
+                except AppError as exc:
+                    yield _sse_event("error", {"code": exc.code.value, "message": exc.message})
+                    await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=None)
+                    yield _done_event()
+                    return
+
+                model_calls += 1
+                model_used = llm_resp.model or model_used
+                prompt_tokens += llm_resp.prompt_tokens
+                completion_tokens += llm_resp.completion_tokens
+                if llm_resp.fallback_used:
+                    fallback_count += 1
+
+                if not llm_resp.tool_calls:
+                    final_text = llm_resp.content
+                    break
+
+                # Append assistant tool_calls turn
+                llm_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": llm_resp.content or None,
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                            for tc in llm_resp.tool_calls
+                        ],
+                    }
+                )
+
+                for tc in llm_resp.tool_calls:
+                    tool_calls += 1
+                    t0 = time.monotonic()
+
+                    # Block hallucinated place_order or unknown tools safely without crashing
+                    if tc.name == "place_order":
+                        err_payload = {
+                            "code": "INVALID_INPUT",
+                            "message": "place_order is not available to the assistant. Show a preview and wait for the user's explicit yes.",
+                        }
+                        yield _sse_event("tool_start", {"call_id": tc.id, "tool": tc.name, "args": {}})
+                        yield _sse_event("tool_end", {"call_id": tc.id, "tool": tc.name, "status": "error", "error_code": "INVALID_INPUT", "duration_ms": 0, "summary": "Blocked: assistant cannot call place_order"})
+                        llm_messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": json.dumps({"error": err_payload})})
+                        continue
+
+                    if tc.name not in AGENT_ALLOWED_TOOL_SET:
+                        err_payload = {
+                            "code": "NOT_FOUND",
+                            "message": f"Unknown tool: {tc.name}",
+                        }
+                        yield _sse_event("tool_start", {"call_id": tc.id, "tool": tc.name, "args": {}})
+                        yield _sse_event("tool_end", {"call_id": tc.id, "tool": tc.name, "status": "error", "error_code": "NOT_FOUND", "duration_ms": 0, "summary": "Unknown tool"})
+                        llm_messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": json.dumps({"error": err_payload})})
+                        continue
+
+                    try:
+                        raw_args = json.loads(tc.arguments_raw or "{}")
+                        if not isinstance(raw_args, dict):
+                            raise ValueError("arguments must be a JSON object")
+                    except Exception:
+                        err_payload = {
+                            "code": "INVALID_INPUT",
+                            "message": "Tool arguments were invalid JSON. Please pass a valid JSON object.",
+                        }
+                        yield _sse_event("tool_start", {"call_id": tc.id, "tool": tc.name, "args": {}})
+                        yield _sse_event("tool_end", {"call_id": tc.id, "tool": tc.name, "status": "error", "error_code": "INVALID_INPUT", "duration_ms": 0, "summary": "Invalid JSON args"})
+                        llm_messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": json.dumps({"error": err_payload})})
+                        continue
+
+                    # Force saved tightened constraints into tool args (model cannot drop them!)
+                    call_args = inject_constraints(tc.name, raw_args, saved_constraints)
+                    yield _sse_event("tool_start", {"call_id": tc.id, "tool": tc.name, "args": call_args})
+
+                    mcp_res = await session.call_tool(tc.name, call_args)
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    parsed = parse_mcp_result(mcp_res)
+
+                    if mcp_res.is_error:
+                        yield _sse_event(
+                            "tool_end",
+                            {"call_id": tc.id, "tool": tc.name, "status": "error", "error_code": parsed.get("code"), "duration_ms": dur_ms, "summary": parsed.get("message", "")},
+                        )
+                        llm_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": json.dumps({"error": parsed}),
+                            }
+                        )
+                    else:
+                        summary = "ok"
+                        if tc.name == "search_restaurants":
+                            summary = f"{len(parsed.get('restaurants', []))} restaurant(s)"
+                        elif tc.name == "get_menu":
+                            summary = f"{len(parsed.get('dishes', []))} dish(es)"
+                        elif tc.name == "add_to_cart":
+                            cart_changed_in_turn = True
+                            previewed_after_change = False
+                            summary = f"total Rs {parsed.get('total', 0)}"
+                            yield _sse_event("cart", parsed)
+                        elif tc.name == "view_cart":
+                            summary = "empty" if parsed.get("is_empty") else f"total Rs {parsed.get('total', 0)}"
+                            yield _sse_event("cart", parsed)
+                        elif tc.name == "preview_order":
+                            previewed_after_change = True
+                            latest_preview = parsed
+                            summary = f"Rs {parsed.get('total', 0)}"
+                            yield _sse_event("preview", parsed)
+                        elif tc.name == "cancel_order":
+                            summary = parsed.get("status", "CANCELLED")
+                            yield _sse_event("order", {"order": parsed})
+
+                        yield _sse_event(
+                            "tool_end",
+                            {"call_id": tc.id, "tool": tc.name, "status": "ok", "error_code": None, "duration_ms": dur_ms, "summary": summary},
+                        )
+                        llm_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": compact_tool_result(tc.name, parsed),
+                            }
+                        )
+
+            # Run preview_order ONCE at the end of a turn that changed the cart
+            # (unless the model already ran preview_order after the last add_to_cart).
+            if cart_changed_in_turn and not previewed_after_change:
+                live_hash_check = await _compute_live_cart_hash(db, user.id)
+                if live_hash_check is not None:
+                    tool_calls += 1
+                    t0 = time.monotonic()
+                    p_args = inject_constraints("preview_order", {}, saved_constraints)
+                    yield _sse_event("tool_start", {"call_id": "tc_auto_preview", "tool": "preview_order", "args": p_args})
+                    p_res = await session.call_tool("preview_order", p_args)
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    p_data = parse_mcp_result(p_res)
+                    if p_res.is_error:
+                        yield _sse_event("tool_end", {"call_id": "tc_auto_preview", "tool": "preview_order", "status": "error", "error_code": p_data.get("code"), "duration_ms": dur_ms, "summary": p_data.get("message", "")})
+                    else:
+                        latest_preview = p_data
+                        yield _sse_event("tool_end", {"call_id": "tc_auto_preview", "tool": "preview_order", "status": "ok", "error_code": None, "duration_ms": dur_ms, "summary": f"Rs {p_data.get('total', 0)}"})
+                        yield _sse_event("preview", p_data)
+
+            # If a preview succeeded during this turn, store it for the NEXT user message only
+            # and emit a deterministic preview summary built strictly from tool data.
+            if latest_preview is not None:
+                live_hash = await _compute_live_cart_hash(db, user.id)
+                if live_hash is not None:
+                    pending = _make_pending_confirmation(latest_preview, live_hash)
+                    reply = _format_preview_message(latest_preview)
+                else:
+                    reply = final_text or "Your cart is currently empty."
+            else:
+                reply = final_text or "I reached the step limit for this turn. Please tell me how you'd like to proceed."
+
+        history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+        await conv_repo.update_conversation_state(
+            db,
+            user.id,
+            conv_id,
+            messages=history,
+            saved_constraints=saved_constraints,
+            pending_confirmation=pending,
+        )
+        yield _sse_event("token", {"text": reply})
+        yield _done_event()
+    finally:
+        # Revoke per-turn internal 'mcp' token cleanly so tokens never pile up.
+        await tokens_repo.revoke_token_by_id(db, user.id, mcp_token_info.id)

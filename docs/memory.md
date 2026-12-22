@@ -41,6 +41,7 @@
 | 2026-12-22 | **Phase 2 commerce & guardrail rules finalized** | `SIM_SPEED > 0` enforced (higher = faster); failed `replace_cart=true` leaves old cart intact; cart constraints tighten diet/allergens even on rejected adds, newer explicit `max_total` replaces old one, reset on empty/order; concurrent `place_order` losers always get `CONFIRMATION_INVALID` (no 500); profile/price change after preview forces new preview (newly added allergy returns `ALLERGEN_BLOCKED`); threshold uses `HIGH_VALUE_THRESHOLD`; `get_menu` works on closed restaurants marked closed; finfish kept separate from shellfish; `open_only=true` default. |
 | 2026-12-22 | **Phase 3 MCP server (`mcp==2.4.0`, v2 `MCPServer`)** | Stateless Streamable HTTP at exact `/mcp` route (no `307` redirect), session manager inside FastAPI lifespan; bearer auth accepts only `'mcp'`/`'eval'` tokens (web session tokens rejected with `401`); `MCP_ALLOWED_HOSTS` env drives `TransportSecuritySettings`; strict types (`StrictInt`/`StrictBool`) on tool inputs; `search_restaurants` defaults to `limit=5` (max `10`); `add_to_cart` requires only `dish_id`; rule/validation/unexpected errors return safe `{code, message, hint}` JSON with no traceback/DB/token leaks; Genie will call `auth_service.create_mcp_token()` for logged-in users. |
 | 2026-12-22 | **Render + Atlas deploy prep** | Added root `Dockerfile` & `.dockerignore` (non-root user, listens on `$PORT`, keeps `backend/data`, excludes `.env`/`.venv`); `TRUSTED_PROXY_HOPS` defaults to `0` (rightmost trusted `X-Forwarded-For` hop — exact Render hop count to be verified post-deploy via temporary server log then removed); `MCP_ALLOWED_HOSTS` auto-expands bare host to both host and `host:*`; app starts cleanly without `GROQ_API_KEY`; in `APP_ENV=production`, fails fast if `MONGODB_URI` is missing or points to localhost (never echoing URI). |
+| 2026-12-22 | **Phase 5 Genie agent backend (`groq==1.7.0`)** | Own custom loop (max 6 steps, no LangChain) connecting over HTTP to `MCP_SERVER_URL` with per-turn revoked `'mcp'` token; LLM receives **7 tools only** (never `place_order`); `preview_order` runs once at end of cart-changing turn; pending preview valid only for next message (any other message or `"no"` clears it; expired refreshes & asks again; external cart-hash change cancels yes); saved diet/allergens persist across conversation while budget clears after order; bad JSON / unknown tool / hallucinated `place_order` return safe tool error & continue; unsupported allergies (e.g. `mustard`, `sesame`) stop before LLM/cart add; `done` SSE event carries eval metrics (`model`, `model_calls`, `tool_calls`, `tokens`, `latency_ms`, `fallback_count`). |
 
 ---
 
@@ -55,14 +56,17 @@
 ---
 
 ## 4. Current Status
-- **Current Phase:** Phase 4 (Hostile Adversarial Testing via `/mcp`) Complete
+- **Current Phase:** Phase 7 Scorer Fixes Complete (Ready to Re-run Intents)
 - **Done:**
-  - Phases 0–3 + Render/Atlas deploy prep + Phase 4 complete.
-  - Wrote [test_adversarial_mcp.py](file:///d:/twiggy/backend/tests/test_adversarial_mcp.py) attacking `/mcp` directly with a real MCP client: all 8 allergens (real dataset dishes + untagged fish dish `D0352` "Fish Fry"), all diets with hostile `diet="nonveg"` overrides, constraint-loosening persistence across turns, forged/reused/expired/cross-user `confirmation_id`, closed restaurant `R013`, out-of-city `R002`/`D0026`, bad quantities, Mongo operators (`$ne`, `$gt`, `$regex`, `$where`) & regex metacharacters, all 8 prompt-injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`), all dataset traps from `prd.md` (Pune paneer biryani, Hyderabad veg tree-nut-free ≤ Rs 150, `"Spice House 7"` vs `R007` `"Dosa Junction 7"`, duplicate `Rava Upma` IDs in `R001`), and cross-city/admin arg spoofing.
-  - **Gap found & fixed in service layer:** `catalog_service.search_restaurants` did not validate `min_rating` (`NaN`/`inf`/`bool`/`<0`/`>5`); added strict check raising `INVALID_INPUT` in `services/catalog_service.py` (and noted that `mcp` client SDK serializes Python `float("nan")` to JSON `null`, so we tested raw `"NaN"`/`"Infinity"`/`-1`/`6` via `/mcp` **and** `float("nan")`/`inf`/`bool` directly on the service).
-  - Full suite: `pytest -v` -> **`67 passed in 40.15s`** (zero tests weakened or skipped).
-  - Did NOT start Phase 5 (Genie agent loop).
-- **Next Action:** Wait for user approval to begin **Phase 5** (custom 7-tool Genie agent loop, yes-gate, Groq free-plan model fallback, SSE streaming).
+  - Phases 0–5 + Render/Atlas deploy prep complete (`74 passed`), `twiggy_eval` seeded (`120`/`3000`/`6`).
+  - User ran 5-intent baseline (`eval/results/baseline_5.jsonl`): caught & fixed two scorer bugs in `eval/run_eval.py`:
+    1. Curly apostrophe `\u2019` / special space `\u202f` caused false `missing_honest_refusal` on #5 & #6 -> added `_normalize_text()` without loosening pass rules.
+    2. `_is_satisfiable()` returned `"no safe ..."` even when `ok=True` on #1 -> now returns `"satisfiable"` when `ok=True`.
+  - Added `_dedupe_latest_by_id()` so rerunning an ID replaces it in summaries (never double-counted).
+  - Updated `backend/app/agent/prompts.py`: offer a real safe alternative in the user's city when not found (never add without consent, never suggest another city).
+  - Documented before/after in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
+  - Added [test_eval_scorer.py](file:///d:/twiggy/backend/tests/test_eval_scorer.py) and ran **tests only** (no live intents run).
+- **Next Action:** User re-runs eval intents against `twiggy_eval` (or moves to **Phase 6** minimal UI).
 
 ---
 

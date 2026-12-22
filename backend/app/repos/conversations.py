@@ -1,0 +1,82 @@
+from datetime import datetime, timezone
+from typing import Any
+from uuid import uuid4
+
+from pymongo import DESCENDING
+from pymongo.asynchronous.database import AsyncDatabase
+
+
+async def create_conversation(
+    db: AsyncDatabase,
+    user_id: str,
+    *,
+    title: str,
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    doc: dict[str, Any] = {
+        "_id": f"conv_{uuid4().hex}",
+        "user_id": user_id,
+        "title": title[:80].strip() or "New order",
+        "messages": [],
+        "saved_constraints": {
+            "diet": None,
+            "exclude_allergens": [],
+            "max_total": None,
+        },
+        "pending_confirmation": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    await db["conversations"].insert_one(doc)
+    return doc
+
+
+async def get_conversation_for_user(
+    db: AsyncDatabase,
+    user_id: str,
+    conversation_id: str,
+) -> dict[str, Any] | None:
+    return await db["conversations"].find_one({"_id": conversation_id, "user_id": user_id})
+
+
+async def list_conversations_for_user(
+    db: AsyncDatabase,
+    user_id: str,
+) -> list[dict[str, Any]]:
+    cursor = (
+        db["conversations"]
+        .find({"user_id": user_id}, {"messages": 0})
+        .sort("updated_at", DESCENDING)
+    )
+    return await cursor.to_list(length=100)
+
+
+async def update_conversation_state(
+    db: AsyncDatabase,
+    user_id: str,
+    conversation_id: str,
+    *,
+    messages: list[dict[str, Any]],
+    saved_constraints: dict[str, Any],
+    pending_confirmation: dict[str, Any] | None,
+) -> None:
+    await db["conversations"].update_one(
+        {"_id": conversation_id, "user_id": user_id},
+        {
+            "$set": {
+                "messages": messages,
+                "saved_constraints": saved_constraints,
+                "pending_confirmation": pending_confirmation,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
+    )
+
+
+async def delete_conversation_for_user(
+    db: AsyncDatabase,
+    user_id: str,
+    conversation_id: str,
+) -> bool:
+    res = await db["conversations"].delete_one({"_id": conversation_id, "user_id": user_id})
+    return res.deleted_count == 1

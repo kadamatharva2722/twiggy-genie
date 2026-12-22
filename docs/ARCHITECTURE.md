@@ -950,7 +950,7 @@ Content-Type: `text/event-stream`. Each frame: `event: <name>\ndata: <json>\n\n`
 | `preview` | `{"confirmation_id": "cfm_...", "expires_at": "...", "total": 180, "eta_minutes": 21, "requires_high_value_confirmation": false, "high_value_step": 0, "items": [...]}` | Renders Preview Card + High-Value Warning when `> 2000`. |
 | `order` | `{"order": {"order_id": "...", "status": "PLACED", "total": 180, "eta_minutes": 21, "placed_at": "..."}}` | Transitions UI to live Order Tracker. |
 | `error` | `{"code": "RATE_LIMITED", "message": "Groq free-tier limit reached. Please retry in a moment."}` | Displays inline error banner / retry state. |
-| `done` | `{"conversation_id": "conv_...", "model": "...", "fallback_used": false, "usage": {"prompt_tokens": 900, "completion_tokens": 120}}` | Closes stream and persists metadata. |
+| `done` | `{"conversation_id": "conv_...", "model": "...", "model_calls": 3, "tool_calls": 2, "tokens": {"prompt_tokens": 900, "completion_tokens": 120, "total_tokens": 1020}, "latency_ms": 842, "fallback_count": 0}` | Closes stream with eval-ready metrics. |
 
 ---
 
@@ -1024,6 +1024,7 @@ elapsed = (now_utc - order.placed_at_utc).total_seconds() * settings.SIM_SPEED
 | `COOKIE_SECURE` | No | `true` in prod | `Secure` flag on session cookie. |
 | `CORS_ORIGINS` | No | `http://localhost:5173` | Allowed origins for local Vite dev. |
 | `PUBLIC_BASE_URL` | No | `http://localhost:8000` | Used in Connect AI App copy-paste MCP snippets. |
+| `MCP_SERVER_URL` | No | `http://127.0.0.1:8000/mcp` | Target `/mcp` URL used by Genie's internal MCP client. |
 | `MCP_ALLOWED_HOSTS` | No | `127.0.0.1,localhost,[::1]` | Allowed `Host` headers for MCP `TransportSecuritySettings` (each entry auto-allows bare host and `host:*`). |
 | `TRUSTED_PROXY_HOPS` | No | `0` | Number of trusted reverse proxies for `X-Forwarded-For` rightmost-hop client IP extraction (verify on Render before setting). |
 | `SESSION_TTL_HOURS` *(Proposed)* | No | `168` | Web session lifetime. |

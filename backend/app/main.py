@@ -7,6 +7,7 @@ from starlette.routing import Route
 from app.api.auth import router as auth_router
 from app.api.cart import router as cart_router
 from app.api.catalog import router as catalog_router
+from app.api.chat import router as chat_router
 from app.api.eval_token import router as eval_token_router
 from app.api.health import router as health_router
 from app.api.orders import router as orders_router
@@ -47,6 +48,7 @@ def create_app() -> FastAPI:
     application.include_router(catalog_router)
     application.include_router(cart_router)
     application.include_router(orders_router)
+    application.include_router(chat_router)
 
     # Exact /mcp route: no 307 trailing-slash redirect.
     application.router.routes.append(

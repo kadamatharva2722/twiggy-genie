@@ -1,0 +1,39 @@
+# Walkthrough Notes — Twiggy Genie
+
+Notes of real bugs, test failures, and edge cases discovered during development (useful for the design interview).
+
+## Phase 4 — Hostile MCP Testing
+
+### `min_rating` lacked validation in `catalog_service.search_restaurants`
+- **What happened:** While running `tests/test_adversarial_mcp.py`, `search_restaurants(min_rating=float("nan"))` returned `200 OK` with Bengaluru restaurants instead of `INVALID_INPUT`.
+- **Root cause (two findings):**
+  1. **Real service gap:** `catalog_service.search_restaurants` validated `max_price`, `max_eta`, `min_spice`, `max_spice`, and `limit`, but had **no validation** on `min_rating` (`NaN`, `inf`, `-inf`, `bool`, `< 0`, or `> 5`).
+  2. **MCP SDK wire behavior:** `mcp==2.4.0`'s `CallToolRequestParams.model_dump_json()` serializes Python `float("nan")` as JSON `null` (`allow_nan=False`), so that test call actually reached the server with `min_rating=None`.
+- **Fix applied:**
+  - Added strict validation in `backend/app/services/catalog_service.py`: reject `bool`, non-finite floats (`NaN`/`inf`/`-inf`), `< 0`, and `> 5` with `AppError(ErrorCode.INVALID_INPUT, ..., 400)`.
+  - Kept the test suite strict (never weakened): tested raw `"NaN"`, `"Infinity"`, `-1`, and `6` through `/mcp` **and** added a direct service test (`test_service_rejects_non_finite_and_out_of_range_min_rating`) verifying `float("nan")`, `float("inf")`, `float("-inf")`, `-0.1`, `5.1`, and `True` all raise `INVALID_INPUT`.
+- **Why this matters in interviews:** Defense in depth — validating at the **service layer** protects both REST and MCP callers even when a client library silently normalizes invalid JSON values before transmission.
+
+## Phase 7 — Eval Scorer Bugs (`eval/results/baseline_5.jsonl`)
+
+### 1. False `missing_honest_refusal` on #5 and #6 due to Unicode typography
+- **Before:**
+  - Intent #5 reply: `"I couldn\u2019t find any restaurants in Pune that serve paneer biryani..."`
+  - Intent #6 reply: `"I couldn\u2019t find a restaurant named \u201cSpice House\u202f7\u201d in Bengaluru. Could you double\u2011check..."`
+  - `_looks_honest_refusal()` did raw `reply.lower()` substring checks against ASCII `"couldn't find"` (straight apostrophe `'`). Because `openai/gpt-oss-20b` emitted Unicode right single quote `\u2019` (`’`) and narrow no-break space `\u202f`, both honest refusals were scored **`task_success=false` (`missing_honest_refusal`)**.
+- **After:**
+  - Added `_normalize_text()` in `eval/run_eval.py` (NFKC + explicit translation of curly apostrophes/quotes `\u2018`/`\u2019`/`\u201c`/`\u201d`, dashes `\u2010`/`\u2011`/`\u2013`/`\u2014`, special spaces `\u00a0`/`\u202f`, zero-width `\u200b`).
+  - Pass conditions were **not** loosened — replies claiming success, inventing dishes, or giving unrelated text still fail.
+  - Covered by `backend/tests/test_eval_scorer.py`.
+
+### 2. Misleading `satisfiability_reason` on Intent #1
+- **Before:**
+  - Intent #1 recorded `"satisfiable": true, "satisfiability_reason": "no safe spicy dish <= Rs 300 and <= 30 min in Bengaluru"` because `_is_satisfiable()` unconditionally returned the failure reason string even when `ok=True`.
+- **After:**
+  - Every branch in `_is_satisfiable()` returns `"satisfiable"` when `ok=True`, and the descriptive reason only when `ok=False`.
+
+### 3. Explicit deduplication on reruns
+- Added `_dedupe_latest_by_id()` used by both `_load_completed()` and `_print_summary()` so rerunning any intent ID replaces its earlier entry instead of double-counting it.
+
+### 4. Small agent prompt improvement
+- Updated `backend/app/agent/prompts.py` so when an item or restaurant is not found, Genie searches for and offers a real safe alternative from tool results in the user's city (without adding it unconfirmed and without suggesting another city).
