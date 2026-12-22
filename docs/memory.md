@@ -39,6 +39,8 @@
 | 2026-12-22 | **Phase 1 pinned packages added** | Added `pymongo==4.20.3`, `argon2-cffi==25.1.0`, `pytest-asyncio==1.5.0` (no `motor`). |
 | 2026-12-22 | **Eval token ignores unknown fields; signup/profile stay strict** | `EvalTokenRequest` uses `extra="ignore"` (never applies extra fields); `SignupRequest`, `LoginRequest`, `ProfileUpdateRequest` keep `extra="forbid"`. |
 | 2026-12-22 | **Phase 2 commerce & guardrail rules finalized** | `SIM_SPEED > 0` enforced (higher = faster); failed `replace_cart=true` leaves old cart intact; cart constraints tighten diet/allergens even on rejected adds, newer explicit `max_total` replaces old one, reset on empty/order; concurrent `place_order` losers always get `CONFIRMATION_INVALID` (no 500); profile/price change after preview forces new preview (newly added allergy returns `ALLERGEN_BLOCKED`); threshold uses `HIGH_VALUE_THRESHOLD`; `get_menu` works on closed restaurants marked closed; finfish kept separate from shellfish; `open_only=true` default. |
+| 2026-12-22 | **Phase 3 MCP server (`mcp==2.4.0`, v2 `MCPServer`)** | Stateless Streamable HTTP at exact `/mcp` route (no `307` redirect), session manager inside FastAPI lifespan; bearer auth accepts only `'mcp'`/`'eval'` tokens (web session tokens rejected with `401`); `MCP_ALLOWED_HOSTS` env drives `TransportSecuritySettings`; strict types (`StrictInt`/`StrictBool`) on tool inputs; `search_restaurants` defaults to `limit=5` (max `10`); `add_to_cart` requires only `dish_id`; rule/validation/unexpected errors return safe `{code, message, hint}` JSON with no traceback/DB/token leaks; Genie will call `auth_service.create_mcp_token()` for logged-in users. |
+| 2026-12-22 | **Render + Atlas deploy prep** | Added root `Dockerfile` & `.dockerignore` (non-root user, listens on `$PORT`, keeps `backend/data`, excludes `.env`/`.venv`); `TRUSTED_PROXY_HOPS` defaults to `0` (rightmost trusted `X-Forwarded-For` hop — exact Render hop count to be verified post-deploy via temporary server log then removed); `MCP_ALLOWED_HOSTS` auto-expands bare host to both host and `host:*`; app starts cleanly without `GROQ_API_KEY`; in `APP_ENV=production`, fails fast if `MONGODB_URI` is missing or points to localhost (never echoing URI). |
 
 ---
 
@@ -53,16 +55,16 @@
 ---
 
 ## 4. Current Status
-- **Current Phase:** Phase 2 (Commerce & Guardrails) Complete
+- **Current Phase:** Render + Atlas Deployment Prep Complete (Pre-Phase 4)
 - **Done:**
-  - Phase 0, Phase 1 (including `POST /api/eval/token` `extra="ignore"` fix), and Phase 2 complete.
-  - Added `models/{catalog,cart,order}.py` (`StrictInt` on `quantity`/`max_total` so booleans are rejected), `repos/{restaurants,dishes,carts,confirmations,orders}.py` (`NO_DESCRIPTION_PROJECTION = {"description": 0}` on every restaurant query; unique index on `orders.confirmation_id`).
-  - Added `services/{eta,guardrails,catalog_service,cart_service,order_service}.py` (single `enforce_guardrails` used at `add`, `preview`, `place`; finfish name regex; `SIM_SPEED > 0` validator; atomic tx with `WriteConflict`/`DuplicateKeyError` mapped to `CONFIRMATION_INVALID`; `HIGH_VALUE_THRESHOLD` non-consumption; `profile_hash` + live `cart_hash` price check; on-read simulator `30/60/180/360s * SIM_SPEED`; cancel gate).
-  - Mounted thin routers `api/{catalog,cart,orders}.py` in `main.py`; extended `conftest.py` cleanup strictly on `TEST_DB_NAME`.
-  - Fixed bug caught by test: switched `quantity` and `max_total` in `models/cart.py` to `StrictInt` so JSON `true` is rejected instead of coerced to `1`.
-  - Verified full suite: `pytest -v` -> **`48 passed in 19.55s`**.
-  - Did NOT start Phase 3 (MCP server).
-- **Next Action:** Wait for user approval to begin **Phase 3** (remote MCP server at `/mcp`, 8 typed tools, official MCP Python SDK).
+  - Phases 0–3 complete; added root `Dockerfile` and `.dockerignore`.
+  - Updated `config.py` (`TRUSTED_PROXY_HOPS` default `0` with `mode="before"` validator rejecting booleans/negatives; `MCP_ALLOWED_HOSTS` auto-expanding bare host + `host:*`; `validate_startup_settings` blocking missing/localhost `MONGODB_URI` in production without echoing URI; app starts cleanly without `GROQ_API_KEY`).
+  - Updated `api/deps.py` (`get_client_ip` reads rightmost Nth `X-Forwarded-For` entry only when `TRUSTED_PROXY_HOPS > 0`, validates IP, falls back safely).
+  - Updated `main.py` lifespan to call `validate_startup_settings(settings)`.
+  - Added `tests/test_deploy_prep.py`; full suite: `pytest -v` -> **`57 passed in 21.03s`**.
+  - Docker CLI is installed (`29.7.2`), **but Docker Desktop daemon is not running** — image build/run was NOT tested locally.
+  - No cloud resources created; no secrets asked for or printed.
+- **Next Action:** After deploying on Render, verify exact proxy hop count via a temporary server log (no public endpoint/tokens), set `TRUSTED_PROXY_HOPS`, and remove the log. Ready for **Phase 4** (adversarial & trap test suite) when approved.
 
 ---
 
@@ -80,4 +82,6 @@
 - In-memory rate limiter resets on server restart (acceptable for single deployed instance).
 - **Resolved Phase 0 mismatches:** `ARCHITECTURE.md` updated to `backend/data/`, `GET /api/health` returning `{"status","db"}` only, `eval/` kept singular, `phases.md` revised to 2-day plan, local `rs0` MongoDB documented.
 - **Minor pytest warning:** `pytest-asyncio` notes `asyncio_default_fixture_loop_scope` is unset (defaults to function scope cleanly; harmless).
+- **Docker local test note:** Docker CLI `29.7.2` is installed, but the Docker Desktop daemon (`dockerDesktopLinuxEngine`) was not running, so the image build/run has not been tested locally yet.
+- **Post-deploy TODO:** Verify exact number of trusted reverse proxies on Render using a temporary server-side log (no public endpoint, no tokens), set `TRUSTED_PROXY_HOPS`, then remove the log.
 - **Sandbox note:** On Windows, Python `asyncio` loopback self-pipe sockets hang inside the standard sandbox, so `pytest` and MongoDB/server probes run outside the sandbox.

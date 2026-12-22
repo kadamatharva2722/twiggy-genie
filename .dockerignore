@@ -1,0 +1,28 @@
+# Secrets & local environment
+.env
+.env.*
+.env.example
+
+# Python virtualenvs & caches
+.venv/
+backend/.venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+.coverage
+htmlcov/
+
+# Tests & local artifacts (keep runtime code & backend/data!)
+backend/tests/
+docs/
+eval/
+frontend/
+node_modules/
+
+# Git & IDE files
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

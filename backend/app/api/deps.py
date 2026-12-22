@@ -1,6 +1,9 @@
+import ipaddress
+
 from fastapi import Depends, Request
 from pymongo.asynchronous.database import AsyncDatabase
 
+from app.config import get_settings
 from app.db import get_db
 from app.errors import AppError, ErrorCode
 from app.models.auth import UserResponse
@@ -9,9 +12,30 @@ from app.services import auth_service
 
 
 def get_client_ip(request: Request) -> str:
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+    """Return real client IP without trusting spoofable X-Forwarded-For entries.
+
+    When TRUSTED_PROXY_HOPS == 0, X-Forwarded-For is ignored completely.
+    When TRUSTED_PROXY_HOPS == N (> 0), selects the Nth entry from the right
+    (appended by the trusted proxy chain), never the leftmost client-supplied IP.
+    """
+    fallback = request.client.host if request.client and request.client.host else "unknown"
+    hops = get_settings().TRUSTED_PROXY_HOPS
+    if hops <= 0:
+        return fallback
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if not xff:
+        return fallback
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    if len(parts) < hops:
+        return fallback
+
+    candidate = parts[-hops]
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return fallback
+    return candidate
 
 
 def _extract_bearer_token(request: Request) -> str | None:

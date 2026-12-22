@@ -154,6 +154,7 @@ async def create_mcp_token(
     user_id: str,
     req: CreateTokenRequest,
 ) -> tuple[str, TokenInfo]:
+    """Issue a revocable 'mcp' token (used by external MCP clients and Genie web chat)."""
     settings = get_settings()
     ttl = timedelta(days=settings.MCP_TOKEN_TTL_DAYS)
     raw_token, doc = await _issue_token(

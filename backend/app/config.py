@@ -1,6 +1,8 @@
 from functools import lru_cache
+import math
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +30,8 @@ CANONICAL_ALLERGENS: tuple[str, ...] = (
     "shellfish",
     "fish",
 )
+
+_LOCAL_DB_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
 
 
 def _collapse_spaces(value: str) -> str:
@@ -69,6 +73,45 @@ def normalize_allergens(raw: list[str]) -> list[str]:
     return result
 
 
+def _extract_mongo_hosts(uri: str) -> list[str]:
+    """Extract hostnames from mongodb:// or mongodb+srv:// without exposing credentials."""
+    parsed = urlsplit(uri)
+    authority = parsed.netloc
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    hosts: list[str] = []
+    for part in authority.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token.startswith("["):
+            host = token.split("]", 1)[0] + "]"
+        else:
+            host = token.split(":", 1)[0]
+        hosts.append(host.lower())
+    return hosts
+
+
+def _expand_allowed_hosts(raw: str) -> list[str]:
+    """Expand each hostname so both bare host and host:* are allowed (preserving IPv6 brackets)."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if item.endswith(":*"):
+            bare = item[:-2]
+            candidates = [bare, item] if bare else [item]
+        else:
+            candidates = [item, f"{item}:*"]
+        for cand in candidates:
+            if cand not in seen:
+                seen.add(cand)
+                expanded.append(cand)
+    return expanded
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and root .env."""
 
@@ -84,7 +127,7 @@ class Settings(BaseSettings):
     MONGODB_DB_NAME: str = "twiggy_genie"
     TEST_DB_NAME: str = ""
 
-    # LLM / Groq Free Plan (Phase 5)
+    # LLM / Groq Free Plan (Phase 5; optional at startup)
     GROQ_API_KEY: str = ""
     GROQ_PRIMARY_MODEL: str = ""
     GROQ_FALLBACK_MODELS: str = ""
@@ -98,6 +141,8 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool | None = None
     CORS_ORIGINS: str = "http://localhost:5173"
     PUBLIC_BASE_URL: str = "http://localhost:8000"
+    MCP_ALLOWED_HOSTS: str = "127.0.0.1,localhost,[::1]"
+    TRUSTED_PROXY_HOPS: int = 0
 
     # Lifetimes & Limits (Proposed defaults from docs/ARCHITECTURE.md)
     SESSION_TTL_HOURS: int = 168
@@ -114,11 +159,23 @@ class Settings(BaseSettings):
     @field_validator("SIM_SPEED")
     @classmethod
     def _validate_sim_speed(cls, v: float) -> float:
-        import math
-
         if isinstance(v, bool) or not math.isfinite(v) or v <= 0:
             raise ValueError("SIM_SPEED must be a finite number greater than 0")
         return float(v)
+
+    @field_validator("TRUSTED_PROXY_HOPS", mode="before")
+    @classmethod
+    def _validate_trusted_proxy_hops(cls, v: object) -> int:
+        if isinstance(v, bool):
+            raise ValueError("TRUSTED_PROXY_HOPS must be an integer >= 0")
+        if isinstance(v, str):
+            v = v.strip()
+            if not v or not v.lstrip("-").isdigit():
+                raise ValueError("TRUSTED_PROXY_HOPS must be an integer >= 0")
+            v = int(v)
+        if not isinstance(v, int) or v < 0:
+            raise ValueError("TRUSTED_PROXY_HOPS must be an integer >= 0")
+        return v
 
     @property
     def cookie_secure_effective(self) -> bool:
@@ -135,8 +192,37 @@ class Settings(BaseSettings):
         return [m.strip() for m in self.GROQ_FALLBACK_MODELS.split(",") if m.strip()]
 
     @property
+    def mcp_allowed_hosts_list(self) -> list[str]:
+        return _expand_allowed_hosts(self.MCP_ALLOWED_HOSTS)
+
+    @property
     def effective_test_db_name(self) -> str:
         return self.TEST_DB_NAME.strip() or f"{self.MONGODB_DB_NAME}_test"
+
+
+def validate_startup_settings(settings: Settings) -> None:
+    """Fail fast in production if MONGODB_URI is missing or points to localhost.
+
+    Never includes the raw URI or credentials in error messages.
+    """
+    if settings.APP_ENV != "production":
+        return
+
+    uri = settings.MONGODB_URI.strip()
+    if not uri:
+        raise RuntimeError(
+            "Startup failed: MONGODB_URI must be set when APP_ENV=production."
+        )
+
+    hosts = _extract_mongo_hosts(uri)
+    if not hosts:
+        raise RuntimeError(
+            "Startup failed: MONGODB_URI does not contain a valid host in production."
+        )
+    if any(h in _LOCAL_DB_HOSTS for h in hosts):
+        raise RuntimeError(
+            "Startup failed: MONGODB_URI cannot point to localhost when APP_ENV=production."
+        )
 
 
 @lru_cache

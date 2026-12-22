@@ -677,7 +677,7 @@ Error response envelope (**Proposed** uniform shape):
   - `max_spice`: `int | null` (optional, default `null`) — `0`–`5` (**Proposed**).
   - `exclude_allergens`: `list[string]` (optional, default `[]`) — unioned with profile allergens (`S3`).
   - `open_only`: `bool` (optional, default `true`, **Proposed**) — if `false`, includes closed restaurants flagged `is_open: false` so users see why a spot cannot take orders.
-  - `limit`: `int` (optional, default `10`, range `1`–`25`, **Proposed**).
+  - `limit`: `int` (optional, default `5`, range `1`–`10`).
 - **Outputs:** `{city: string, effective_diet: string, effective_allergens: list[string], results: [{restaurant_id, name, cuisines, rating, is_open, distance_km, eta_minutes_estimate, matching_dishes: [{dish_id, name, price, veg_type, jain_friendly, spice_level, allergens, prep_minutes, rating}]}]}`
 - **Checks:** User city only, valid diet/allergens/spice range (`S8`), `description` excluded (`U2`), `open_only` defaults to `true` (pending user confirmation in `memory.md`).
 - **Errors:** `INVALID_INPUT`
@@ -1024,6 +1024,8 @@ elapsed = (now_utc - order.placed_at_utc).total_seconds() * settings.SIM_SPEED
 | `COOKIE_SECURE` | No | `true` in prod | `Secure` flag on session cookie. |
 | `CORS_ORIGINS` | No | `http://localhost:5173` | Allowed origins for local Vite dev. |
 | `PUBLIC_BASE_URL` | No | `http://localhost:8000` | Used in Connect AI App copy-paste MCP snippets. |
+| `MCP_ALLOWED_HOSTS` | No | `127.0.0.1,localhost,[::1]` | Allowed `Host` headers for MCP `TransportSecuritySettings` (each entry auto-allows bare host and `host:*`). |
+| `TRUSTED_PROXY_HOPS` | No | `0` | Number of trusted reverse proxies for `X-Forwarded-For` rightmost-hop client IP extraction (verify on Render before setting). |
 | `SESSION_TTL_HOURS` *(Proposed)* | No | `168` | Web session lifetime. |
 | `MCP_TOKEN_TTL_DAYS` *(Proposed)* | No | `30` | User MCP bearer token lifetime. |
 | `EVAL_TOKEN_TTL_HOURS` *(Proposed)* | No | `24` | Eval token lifetime. |
