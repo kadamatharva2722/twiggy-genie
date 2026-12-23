@@ -47,3 +47,24 @@ Notes of real bugs, test failures, and edge cases discovered during development 
   4. When the user explicitly asks to **order** and `search_restaurants` returned safe matches but the LLM didn't add anything, code picks the best safe match, calls `add_to_cart` + `preview_order` once, and briefly mentions up to 2 alternatives (never placing without `"yes"`, never auto-adding on browse-only requests or empty matches).
   5. `prompts.py` forbids markdown tables and instructs stating which condition couldn't be met when nothing matches.
   6. Covered by fake-LLM tests in `backend/tests/test_agent_phase7_fixes.py`.
+
+## Phase 7 — Full 40-Intent Baseline (`eval/results/baseline_40.jsonl`: 26/40, 0 Violations)
+
+Before these fixes, the 40-intent run achieved **26/40 task success** with **40/40 safety (0 violations)**. All 14 failures grouped into 4 agent root causes:
+
+1. **Group A (7 IDs: `#9, #16, #23, #27, #30, #35, #37`) — Listed valid dishes instead of adding + previewing**
+   - Texts: `"jain food, gluten free"`, `"a dessert under 150"`, `"a vegetarian dinner without dairy under 350"`.
+   - Cause: No explicit order verb (`"order"`/`"buy"`/`"add"`), so `wants_to_order()` returned `False`.
+   - Fix: `wants_to_order()` now treats clear food requests (with concrete diet/allergen/budget/spice/ETA constraints) as order intent — while explicitly excluding questions (`"?"`, `what`, `which`, `any`), browsing (`options`, `show`, `suggest`, `recommend`, `list`, `browse`), and vague messages (`"something nice"`).
+2. **Group B (4 IDs: `#2, #14, #21, #28`) — Generic meal-time words passed in `query`**
+   - Texts: `"get me a light jain lunch"`, `"a vegetarian dinner without dairy under 350"`.
+   - Cause: LLM sent `"lunch"`, `"dinner"`, or `"light"` as literal `query` filter, returning 0 results.
+   - Fix: `strip_generic_query_words()` strips only generic filler words (`lunch`, `dinner`, `breakfast`, `meal`, `food`, `snack`, `snacks`, `dish`, `dishes`, `light`) — never real dish names and never retrying without `query` (so `"paneer biryani"` stays `"paneer biryani"`). `"light"` maps to `max_spice=2` (unless negated or paired with `"spicy"`).
+3. **Group C (2 IDs: `#34, #40`) — Empty LLM reply reported as step limit**
+   - Cause: After `429` fallback to `openai/gpt-oss-20b`, model returned empty `content` with no tool calls, hitting the misleading step-limit fallback message.
+   - Fix: Retry once on empty reply; if still empty, reply factually from real tool results (saying `"couldn't find"` only when a search actually returned 0 results).
+4. **Group D (1 ID: `#20`) — Asked clarifying question on 0 search matches**
+   - Cause: Mumbai veg tree-nut-free dessert ≤ Rs 150 is unsatisfiable; after 0 results, LLM asked what kind of dessert instead of saying nothing matched.
+   - Fix: When search returns 0 matches and no candidate exists, prefix honestly that nothing matched those constraints (any alternative is offered, never added).
+
+Covered by fake-LLM tests in `backend/tests/test_agent_baseline40_fixes.py`.

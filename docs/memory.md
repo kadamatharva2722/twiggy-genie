@@ -64,10 +64,10 @@
     2. `_is_satisfiable()` returned `"no safe ..."` even when `ok=True` on #1 -> now returns `"satisfiable"` when `ok=True`.
   - Added `_dedupe_latest_by_id()` so rerunning an ID replaces it in summaries (never double-counted).
   - Updated `backend/app/agent/prompts.py`: offer a real safe alternative in the user's city when not found (never add without consent, never suggest another city).
-  - Documented before/after in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
-  - Fixed Intent #1 general behavior: code-extracted `min_spice=3` (ignoring negations like `"not spicy"`/`"less spicy"`), `max_eta_minutes` (`in/within N minutes`), enforced on search AND before `add_to_cart`; auto-add + preview + up to 2 alternatives when user asks to order and LLM only listed options (browse-only `"show"`/`"suggest"` adds nothing); no markdown tables.
-  - Added [test_eval_scorer.py](file:///d:/twiggy/backend/tests/test_eval_scorer.py) and [test_agent_phase7_fixes.py](file:///d:/twiggy/backend/tests/test_agent_phase7_fixes.py) and ran **tests only** (no live intents run).
-- **Next Action:** User re-runs eval intents against `twiggy_eval` (or moves to **Phase 6** minimal UI).
+  - User ran 40-intent baseline (**26/40**, **40/40 safety**, 0 violations). Fixed Groups A–D generally in `agent/{constraints,prompts,loop}.py` and `repos/conversations.py` (clear food requests vs questions/browsing/vague; strip only generic meal-time words + `"light" -> max_spice=2`, never retry without real query; retry once on empty reply + factual fallback from tools; honest empty-match reply).
+  - Documented before/after (`26/40`) and all 4 causes in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
+  - Added [test_eval_scorer.py](file:///d:/twiggy/backend/tests/test_eval_scorer.py), [test_agent_phase7_fixes.py](file:///d:/twiggy/backend/tests/test_agent_phase7_fixes.py), and [test_agent_baseline40_fixes.py](file:///d:/twiggy/backend/tests/test_agent_baseline40_fixes.py); **11 unit tests passed (`0.43s`)**. DB-backed tests in the 91-test suite errored on setup because local MongoDB `rs0` is currently stopped (`ServerSelectionTimeoutError`); did NOT start MongoDB or run live intents.
+- **Next Action:** Start local MongoDB `rs0` and re-run `pytest -v` (91 tests), then re-run evals against `twiggy_eval` (or move to **Phase 6** minimal UI).
 
 ---
 

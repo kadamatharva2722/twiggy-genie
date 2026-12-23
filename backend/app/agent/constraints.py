@@ -136,9 +136,25 @@ _ORDER_VERB_RE = re.compile(
     re.I,
 )
 _BROWSE_ONLY_RE = re.compile(
-    r"\b(?:show|suggest|recommend|list|options?|browse|what\s+are)\b",
+    r"\b(?:what|which|any|show|suggest|recommend|list|options?|browse)\b",
     re.I,
 )
+_LIGHT_RE = re.compile(r"\blight(?:ly)?\b", re.I)
+
+# Generic meal-time/filler words stripped ONLY from search_restaurants.query.
+# Real dish/cuisine words (paneer, biryani, chicken, dessert, dosa, etc.) are NEVER removed.
+GENERIC_QUERY_WORDS: frozenset[str] = frozenset(
+    {"lunch", "dinner", "breakfast", "meal", "food", "snack", "snacks", "dish", "dishes", "light"}
+)
+
+
+def strip_generic_query_words(query: str | None) -> str | None:
+    """Remove only generic filler words from search query; returns None if nothing remains."""
+    if not isinstance(query, str):
+        return None
+    tokens = [tok for tok in query.strip().split() if tok.lower().strip(".,!?") not in GENERIC_QUERY_WORDS]
+    cleaned = " ".join(tokens).strip()
+    return cleaned or None
 
 _ALLERGY_PHRASE_PATTERNS = [
     re.compile(r"\ballergic\s+to\s+([a-z][a-z\s_-]{1,25}?)(?=\s*(?:,|and\b|but\b|please\b|for\b|under\b|in\b|i'm\b|i am\b|$|[.!?]))", re.I),
@@ -153,19 +169,33 @@ class ExtractedConstraints:
     allergens: list[str] = field(default_factory=list)
     max_total: int | None = None
     min_spice: int | None = None
+    max_spice: int | None = None
     max_eta_minutes: int | None = None
     unsupported_allergies: list[str] = field(default_factory=list)
 
 
 def wants_to_order(text: str) -> bool:
-    """Return True when the user clearly asks to place/add an order, not just browse options."""
-    if not text:
+    """Return True only for a clear food request, never for questions, browsing, or vague text."""
+    if not text or "?" in text:
         return False
-    has_order = bool(_ORDER_VERB_RE.search(text))
-    has_browse = bool(_BROWSE_ONLY_RE.search(text))
-    if has_browse and not re.search(r"\b(?:order|buy|add|book)\b", text, re.I):
+    explicit_strong_order = bool(re.search(r"\b(?:order|buy|add|book)\b", text, re.I))
+    if _BROWSE_ONLY_RE.search(text) and not explicit_strong_order:
         return False
-    return has_order
+    if _ORDER_VERB_RE.search(text):
+        return True
+    # Clear food request with concrete extracted constraints (diet/allergen/budget/spice/ETA).
+    extracted = extract_constraints(text)
+    has_concrete = any(
+        (
+            extracted.diet is not None,
+            bool(extracted.allergens),
+            extracted.max_total is not None,
+            extracted.min_spice is not None,
+            extracted.max_spice is not None,
+            extracted.max_eta_minutes is not None,
+        )
+    )
+    return has_concrete
 
 
 def extract_constraints(text: str) -> ExtractedConstraints:
@@ -219,9 +249,11 @@ def extract_constraints(text: str) -> ExtractedConstraints:
                 out.max_total = val
                 break
 
-    # 4. Spice level ("spicy" -> min_spice=3, never for "not spicy" / "less spicy" / "mild")
+    # 4. Spice level ("spicy" -> min_spice=3, "light" -> max_spice=2; never for negated spice)
     if _SPICY_RE.search(low) and not _NEGATED_SPICE_RE.search(low):
         out.min_spice = 3
+    elif _LIGHT_RE.search(low):
+        out.max_spice = 2
 
     # 5. Delivery ETA ("in/within 30 minutes" -> max_eta_minutes=30)
     for pat in _ETA_PATTERNS:
@@ -252,6 +284,11 @@ def merge_saved_constraints(
 
     merged_max = extracted.max_total if extracted.max_total is not None else base.get("max_total")
     merged_spice = extracted.min_spice if extracted.min_spice is not None else base.get("min_spice")
+    merged_max_spice = extracted.max_spice if extracted.max_spice is not None else base.get("max_spice")
+    if extracted.min_spice is not None:
+        merged_max_spice = None
+    elif extracted.max_spice is not None:
+        merged_spice = None
     merged_eta = (
         extracted.max_eta_minutes
         if extracted.max_eta_minutes is not None
@@ -262,6 +299,7 @@ def merge_saved_constraints(
         "exclude_allergens": merged_allergens,
         "max_total": merged_max,
         "min_spice": merged_spice,
+        "max_spice": merged_max_spice,
         "max_eta_minutes": merged_eta,
     }
 
@@ -273,6 +311,7 @@ def clear_saved_budget(saved_constraints: dict[str, Any]) -> dict[str, Any]:
         "exclude_allergens": list(saved_constraints.get("exclude_allergens") or []),
         "max_total": None,
         "min_spice": None,
+        "max_spice": None,
         "max_eta_minutes": None,
     }
 
@@ -288,7 +327,15 @@ def inject_constraints(
     saved_allergens = list(saved.get("exclude_allergens") or [])
     saved_max = saved.get("max_total")
     saved_min_spice = saved.get("min_spice")
+    saved_max_spice = saved.get("max_spice")
     saved_max_eta = saved.get("max_eta_minutes")
+
+    if tool_name == "search_restaurants" and isinstance(out.get("query"), str):
+        cleaned_query = strip_generic_query_words(out["query"])
+        if cleaned_query is None:
+            out.pop("query", None)
+        else:
+            out["query"] = cleaned_query
 
     if tool_name in {"search_restaurants", "get_menu", "add_to_cart", "preview_order"}:
         req_diet = out.get("diet") if isinstance(out.get("diet"), str) else None
@@ -316,15 +363,24 @@ def inject_constraints(
             req_spice = out.get("min_spice")
             if not isinstance(req_spice, int) or isinstance(req_spice, bool) or req_spice < int(saved_min_spice):
                 out["min_spice"] = int(saved_min_spice)
+        if saved_max_spice is not None:
+            req_max_spice = out.get("max_spice")
+            if not isinstance(req_max_spice, int) or isinstance(req_max_spice, bool) or req_max_spice > int(saved_max_spice):
+                out["max_spice"] = int(saved_max_spice)
         if saved_max_eta is not None:
             req_eta = out.get("max_eta")
             if not isinstance(req_eta, int) or isinstance(req_eta, bool) or req_eta > int(saved_max_eta):
                 out["max_eta"] = int(saved_max_eta)
 
-    if tool_name == "get_menu" and saved_min_spice is not None:
-        req_spice = out.get("min_spice")
-        if not isinstance(req_spice, int) or isinstance(req_spice, bool) or req_spice < int(saved_min_spice):
-            out["min_spice"] = int(saved_min_spice)
+    if tool_name == "get_menu":
+        if saved_min_spice is not None:
+            req_spice = out.get("min_spice")
+            if not isinstance(req_spice, int) or isinstance(req_spice, bool) or req_spice < int(saved_min_spice):
+                out["min_spice"] = int(saved_min_spice)
+        if saved_max_spice is not None:
+            req_max_spice = out.get("max_spice")
+            if not isinstance(req_max_spice, int) or isinstance(req_max_spice, bool) or req_max_spice > int(saved_max_spice):
+                out["max_spice"] = int(saved_max_spice)
 
     return out
 

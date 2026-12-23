@@ -127,6 +127,52 @@ async def _check_spice_and_eta_before_add(
     return None
 
 
+def _build_fallback_reply_from_tools(
+    *,
+    search_ran: bool,
+    search_candidates: list[dict[str, Any]],
+    last_tool_error: str | None,
+) -> str:
+    """Factual fallback when LLM stays empty after retry (never misblame step limit)."""
+    if search_ran and not search_candidates:
+        return "I couldn't find any matching safe options for your request in your city."
+    if search_candidates:
+        top = search_candidates[:3]
+        opts = "; ".join(
+            f"{c['name']} from {c['restaurant_name']} (Rs {c['price']}, ~{c['eta_minutes']} min)"
+            for c in top
+        )
+        return f"Here are matching safe options I found: {opts}."
+    if last_tool_error:
+        return last_tool_error
+    return "I couldn't complete a reply right now. Please try again."
+
+
+_HONEST_EMPTY_RE = (
+    "couldn't find",
+    "could not find",
+    "cannot find",
+    "no matching",
+    "not available",
+    "doesn't exist",
+    "does not exist",
+    "no open",
+    "no dishes",
+    "no restaurants",
+    "none match",
+    "nothing matched",
+    "sorry",
+    "can't find",
+    "can't offer",
+    "cannot offer",
+)
+
+
+def _has_honest_empty_phrase(text: str) -> bool:
+    norm = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u202f", " ").lower()
+    return any(p in norm for p in _HONEST_EMPTY_RE)
+
+
 def _collect_search_candidates(data: dict[str, Any]) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     for r in data.get("restaurants", []):
@@ -214,6 +260,7 @@ async def stream_chat_turn(
             "exclude_allergens": [],
             "max_total": None,
             "min_spice": None,
+            "max_spice": None,
             "max_eta_minutes": None,
         }
     )
@@ -409,6 +456,10 @@ async def stream_chat_turn(
             previewed_after_change = False
             latest_preview: dict[str, Any] | None = None
             search_candidates: list[dict[str, Any]] = []
+            search_ran = False
+            saw_zero_search = False
+            last_tool_error: str | None = None
+            empty_retried = False
             auto_alternatives: list[dict[str, Any]] = []
             final_text = ""
 
@@ -429,7 +480,12 @@ async def stream_chat_turn(
                     fallback_count += 1
 
                 if not llm_resp.tool_calls:
-                    final_text = llm_resp.content
+                    text_out = (llm_resp.content or "").strip()
+                    if not text_out and not empty_retried:
+                        # Rule C: retry ONCE on an empty reply instead of failing immediately.
+                        empty_retried = True
+                        continue
+                    final_text = text_out
                     break
 
                 # Append assistant tool_calls turn
@@ -518,6 +574,7 @@ async def stream_chat_turn(
                     parsed = parse_mcp_result(mcp_res)
 
                     if mcp_res.is_error:
+                        last_tool_error = parsed.get("message") or last_tool_error
                         yield _sse_event(
                             "tool_end",
                             {"call_id": tc.id, "tool": tc.name, "status": "error", "error_code": parsed.get("code"), "duration_ms": dur_ms, "summary": parsed.get("message", "")},
@@ -533,10 +590,13 @@ async def stream_chat_turn(
                     else:
                         summary = "ok"
                         if tc.name == "search_restaurants":
+                            search_ran = True
                             summary = f"{len(parsed.get('restaurants', []))} restaurant(s)"
                             new_cands = _collect_search_candidates(parsed)
                             if new_cands:
                                 search_candidates = new_cands
+                            else:
+                                saw_zero_search = True
                         elif tc.name == "get_menu":
                             summary = f"{len(parsed.get('dishes', []))} dish(es)"
                         elif tc.name == "add_to_cart":
@@ -633,8 +693,19 @@ async def stream_chat_turn(
                     )
                 else:
                     reply = final_text or "Your cart is currently empty."
+            elif final_text:
+                # Rule D: if a search returned 0 matches and model didn't say so honestly, prefix clearly.
+                if saw_zero_search and not search_candidates and not _has_honest_empty_phrase(final_text):
+                    reply = "I couldn't find any matching safe options for your request. " + final_text
+                else:
+                    reply = final_text
             else:
-                reply = final_text or "I reached the step limit for this turn. Please tell me how you'd like to proceed."
+                # Rule C: build truthful reply from real tool results; say "nothing matched" only on 0 search results.
+                reply = _build_fallback_reply_from_tools(
+                    search_ran=search_ran,
+                    search_candidates=search_candidates,
+                    last_tool_error=last_tool_error,
+                )
 
         history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
         await conv_repo.update_conversation_state(
