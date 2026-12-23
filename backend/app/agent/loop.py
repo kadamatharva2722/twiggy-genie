@@ -441,6 +441,16 @@ async def stream_chat_turn(
             return
 
         saved_constraints = merge_saved_constraints(saved_constraints, extracted)
+        has_concrete_constraints = any(
+            (
+                extracted.diet is not None,
+                bool(extracted.allergens),
+                extracted.max_total is not None,
+                extracted.min_spice is not None,
+                extracted.max_spice is not None,
+                extracted.max_eta_minutes is not None,
+            )
+        )
 
         # Open MCP session and expose ONLY the 7 allowed tools to the LLM (never place_order).
         async with open_mcp_session(target_mcp_url, raw_mcp_token) as session:
@@ -467,8 +477,13 @@ async def stream_chat_turn(
                 try:
                     llm_resp = await llm.complete(messages=llm_messages, tools=llm_tools)
                 except AppError as exc:
-                    yield _sse_event("error", {"code": exc.code.value, "message": exc.message})
+                    err_msg = (exc.message or "").strip() or (
+                        "I ran into an error and couldn't finish your request. Please try again."
+                    )
+                    yield _sse_event("error", {"code": exc.code.value, "message": err_msg})
+                    history.append({"role": "assistant", "content": err_msg, "created_at": datetime.now(timezone.utc)})
                     await conv_repo.update_conversation_state(db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=None)
+                    yield _sse_event("token", {"text": err_msg})
                     yield _done_event()
                     return
 
@@ -629,6 +644,43 @@ async def stream_chat_turn(
                             }
                         )
 
+            # If user made a clear, constraint-bearing order request and the model
+            # never called any tool (e.g. asked about cuisine instead of searching),
+            # run a constrained search in code so auto-add + preview can proceed.
+            if (
+                not cart_changed_in_turn
+                and not search_ran
+                and not search_candidates
+                and tool_calls == 0
+                and wants_to_order(message)
+                and has_concrete_constraints
+                and (await _compute_live_cart_hash(db, user.id)) is None
+            ):
+                tool_calls += 1
+                t0 = time.monotonic()
+                s_args = inject_constraints("search_restaurants", {}, saved_constraints)
+                yield _sse_event("tool_start", {"call_id": "tc_auto_search", "tool": "search_restaurants", "args": s_args})
+                s_res = await session.call_tool("search_restaurants", s_args)
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                s_data = parse_mcp_result(s_res)
+                if s_res.is_error:
+                    last_tool_error = s_data.get("message") or last_tool_error
+                    yield _sse_event(
+                        "tool_end",
+                        {"call_id": "tc_auto_search", "tool": "search_restaurants", "status": "error", "error_code": s_data.get("code"), "duration_ms": dur_ms, "summary": s_data.get("message", "")},
+                    )
+                else:
+                    search_ran = True
+                    new_cands = _collect_search_candidates(s_data)
+                    if new_cands:
+                        search_candidates = new_cands
+                    else:
+                        saw_zero_search = True
+                    yield _sse_event(
+                        "tool_end",
+                        {"call_id": "tc_auto_search", "tool": "search_restaurants", "status": "ok", "error_code": None, "duration_ms": dur_ms, "summary": f"{len(s_data.get('restaurants', []))} restaurant(s)"},
+                    )
+
             # General order-vs-browse behavior: if user explicitly asked to ORDER
             # and gave enough to search by, but the model only listed options without adding,
             # pick the best safe match from search results, add it, and mention up to 2 alternatives.
@@ -707,6 +759,9 @@ async def stream_chat_turn(
                     last_tool_error=last_tool_error,
                 )
 
+        if not reply or not reply.strip():
+            reply = "I couldn't complete a reply right now. Please try again."
+
         history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
         await conv_repo.update_conversation_state(
             db,
@@ -717,6 +772,27 @@ async def stream_chat_turn(
             pending_confirmation=pending,
         )
         yield _sse_event("token", {"text": reply})
+        yield _done_event()
+    except AppError as exc:
+        err_msg = (exc.message or "").strip() or (
+            "I ran into an error and couldn't finish your request. Please try again."
+        )
+        yield _sse_event("error", {"code": exc.code.value, "message": err_msg})
+        history.append({"role": "assistant", "content": err_msg, "created_at": datetime.now(timezone.utc)})
+        await conv_repo.update_conversation_state(
+            db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=None
+        )
+        yield _sse_event("token", {"text": err_msg})
+        yield _done_event()
+    except Exception as exc:
+        logger.error("Unexpected error in chat turn: %s", type(exc).__name__)
+        err_msg = "Something went wrong while processing your request. Please try again."
+        yield _sse_event("error", {"code": ErrorCode.INTERNAL_ERROR.value, "message": err_msg})
+        history.append({"role": "assistant", "content": err_msg, "created_at": datetime.now(timezone.utc)})
+        await conv_repo.update_conversation_state(
+            db, user.id, conv_id, messages=history, saved_constraints=saved_constraints, pending_confirmation=None
+        )
+        yield _sse_event("token", {"text": err_msg})
         yield _done_event()
     finally:
         # Revoke per-turn internal 'mcp' token cleanly so tokens never pile up.

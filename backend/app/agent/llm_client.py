@@ -5,7 +5,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from groq import APIStatusError, AsyncGroq, RateLimitError
+from groq import APIError, APIStatusError, AsyncGroq, RateLimitError
 
 from app.config import get_settings
 from app.errors import AppError, ErrorCode
@@ -141,6 +141,13 @@ class GroqLLMClient:
                             continue
                         break  # Move to next fallback model
                     logger.error("Groq API error on model=%s status=%s", model, status)
+                    raise AppError(
+                        ErrorCode.INTERNAL_ERROR,
+                        "The assistant is temporarily unavailable. Please try again.",
+                        status_code=502,
+                    )
+                except APIError as exc:
+                    logger.error("Groq connection/API error on model=%s type=%s", model, type(exc).__name__)
                     raise AppError(
                         ErrorCode.INTERNAL_ERROR,
                         "The assistant is temporarily unavailable. Please try again.",

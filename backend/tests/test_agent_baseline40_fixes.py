@@ -22,6 +22,7 @@ from app.agent.constraints import (
 from app.agent.llm_client import LLMResponse, LLMToolCall
 from app.agent.loop import stream_chat_turn
 from app.config import get_settings
+from app.errors import AppError, ErrorCode
 from app.main import create_app
 from app.models.auth import SignupRequest
 from app.services import auth_service
@@ -340,3 +341,157 @@ async def test_group_c_empty_reply_retries_once_and_falls_back_from_tools(
     assert "step limit" not in reply3.lower()
     assert "couldn't find" not in reply3.lower()
     assert "matching safe options" in reply3.lower()
+
+
+@pytest.mark.asyncio
+async def test_eval28_llm_error_after_tool_call_never_ends_empty(
+    live_server: str,
+    test_db: AsyncDatabase,
+) -> None:
+    mcp_url = f"{live_server}/mcp"
+    user, _, _ = await auth_service.signup(
+        test_db,
+        SignupRequest(
+            name="ErrAfterTool",
+            email="err28@example.com",
+            password="StrongPassword123!",
+            city="Hyderabad",
+            diet="veg",
+            allergens=["dairy"],
+            budget=500,
+        ),
+    )
+
+    class _RaiseOnStep2LLM:
+        def __init__(self, exc: Exception) -> None:
+            self._step = 0
+            self._exc = exc
+
+        async def complete(
+            self,
+            *,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+        ) -> LLMResponse:
+            self._step += 1
+            if self._step == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[LLMToolCall(id="s1", name="search_restaurants", arguments_raw="{}")],
+                    model="fake-28",
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                )
+            raise self._exc
+
+    # Case 1: AppError (e.g. Groq 502 / INTERNAL_ERROR) on step 2 after search_restaurants
+    ev_app = _parse_sse(
+        [
+            c
+            async for c in stream_chat_turn(
+                test_db,
+                user,
+                message="a vegetarian dinner without dairy under 350",
+                llm_client=_RaiseOnStep2LLM(
+                    AppError(ErrorCode.INTERNAL_ERROR, "The assistant is temporarily unavailable. Please try again.", 502)
+                ),
+                mcp_url=mcp_url,
+            )
+        ]
+    )
+    ev_app_dict = dict(ev_app)
+    assert ev_app_dict["error"]["code"] == "INTERNAL_ERROR"
+    assert ev_app_dict["token"]["text"].strip() == ev_app_dict["error"]["message"]
+    assert ev_app_dict["done"]["model_calls"] == 1
+    assert ev_app_dict["done"]["tool_calls"] == 1
+    conv_id = ev_app_dict["done"]["conversation_id"]
+    conv_doc = await test_db["conversations"].find_one({"_id": conv_id})
+    assert conv_doc["messages"][-1]["role"] == "assistant"
+    assert conv_doc["messages"][-1]["content"] == ev_app_dict["error"]["message"]
+
+    # Case 2: Unexpected non-AppError exception mid-turn still yields error + non-empty token + done
+    ev_unexp = _parse_sse(
+        [
+            c
+            async for c in stream_chat_turn(
+                test_db,
+                user,
+                message="a vegetarian dinner without dairy under 350",
+                llm_client=_RaiseOnStep2LLM(RuntimeError("boom")),
+                mcp_url=mcp_url,
+            )
+        ]
+    )
+    ev_unexp_dict = dict(ev_unexp)
+    assert ev_unexp_dict["error"]["code"] == "INTERNAL_ERROR"
+    assert ev_unexp_dict["token"]["text"].strip() != ""
+    assert "boom" not in ev_unexp_dict["token"]["text"].lower()
+    assert "done" in ev_unexp_dict
+
+
+@pytest.mark.asyncio
+async def test_eval30_auto_search_when_clear_order_has_zero_tool_calls(
+    live_server: str,
+    test_db: AsyncDatabase,
+) -> None:
+    mcp_url = f"{live_server}/mcp"
+    user, _, _ = await auth_service.signup(
+        test_db,
+        SignupRequest(
+            name="JainChennai",
+            email="jain30@example.com",
+            password="StrongPassword123!",
+            city="Chennai",
+            diet="jain",
+            allergens=["gluten"],
+            budget=500,
+        ),
+    )
+
+    # Model asks about cuisine with 0 tool calls on a clear constraint-bearing request
+    llm_ask = FakeLLM(
+        [LLMResponse(content="Do you have a particular cuisine or dish in mind?", model="fake-30")]
+    )
+    ev = _parse_sse(
+        [
+            c
+            async for c in stream_chat_turn(
+                test_db,
+                user,
+                message="jain food, gluten free",
+                llm_client=llm_ask,
+                mcp_url=mcp_url,
+            )
+        ]
+    )
+    searches = [p for n, p in ev if n == "tool_start" and p["tool"] == "search_restaurants"]
+    assert len(searches) == 1
+    assert searches[0]["args"]["diet"] == "jain"
+    assert searches[0]["args"]["exclude_allergens"] == ["gluten"]
+    assert any(n == "cart" for n, _ in ev)
+    assert [n for n, _ in ev].count("preview") == 1
+    assert not any(n == "order" for n, _ in ev)
+    assert await test_db["orders"].count_documents({"user_id": user.id}) == 0
+
+    # Vague, question, and browse messages with 0 tool calls MUST NOT search or add anything
+    for msg in (
+        "something nice",
+        "what jain food?",
+        "suggest jain food, gluten free",
+    ):
+        llm_noop = FakeLLM([LLMResponse(content="Sure, what would you prefer?", model="fake-30")])
+        ev_noop = _parse_sse(
+            [
+                c
+                async for c in stream_chat_turn(
+                    test_db,
+                    user,
+                    message=msg,
+                    llm_client=llm_noop,
+                    mcp_url=mcp_url,
+                )
+            ]
+        )
+        assert not any(n == "tool_start" for n, _ in ev_noop), f"Must not search on: {msg!r}"
+        assert not any(n == "cart" for n, _ in ev_noop), f"Must not add on: {msg!r}"
+        assert not any(n == "preview" for n, _ in ev_noop), f"Must not preview on: {msg!r}"

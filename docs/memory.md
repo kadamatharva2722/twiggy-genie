@@ -56,18 +56,21 @@
 ---
 
 ## 4. Current Status
-- **Current Phase:** Phase 7 Scorer Fixes Complete (Ready to Re-run Intents)
+- **Current Phase:** Phase 7 `#28` & `#30` General Fixes Complete (Ready for Re-eval or Phase 6 UI)
 - **Done:**
-  - Phases 0–5 + Render/Atlas deploy prep complete (`74 passed`), `twiggy_eval` seeded (`120`/`3000`/`6`).
+  - Phases 0–5 + Render/Atlas deploy prep complete, `twiggy_eval` seeded (`120`/`3000`/`6`).
   - User ran 5-intent baseline (`eval/results/baseline_5.jsonl`): caught & fixed two scorer bugs in `eval/run_eval.py`:
     1. Curly apostrophe `\u2019` / special space `\u202f` caused false `missing_honest_refusal` on #5 & #6 -> added `_normalize_text()` without loosening pass rules.
     2. `_is_satisfiable()` returned `"no safe ..."` even when `ok=True` on #1 -> now returns `"satisfiable"` when `ok=True`.
   - Added `_dedupe_latest_by_id()` so rerunning an ID replaces it in summaries (never double-counted).
   - Updated `backend/app/agent/prompts.py`: offer a real safe alternative in the user's city when not found (never add without consent, never suggest another city).
   - User ran 40-intent baseline (**26/40**, **40/40 safety**, 0 violations). Fixed Groups A–D generally in `agent/{constraints,prompts,loop}.py` and `repos/conversations.py` (clear food requests vs questions/browsing/vague; strip only generic meal-time words + `"light" -> max_spice=2`, never retry without real query; retry once on empty reply + factual fallback from tools; honest empty-match reply).
-  - Documented before/after (`26/40`) and all 4 causes in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
-  - Added [test_eval_scorer.py](file:///d:/twiggy/backend/tests/test_eval_scorer.py), [test_agent_phase7_fixes.py](file:///d:/twiggy/backend/tests/test_agent_phase7_fixes.py), and [test_agent_baseline40_fixes.py](file:///d:/twiggy/backend/tests/test_agent_baseline40_fixes.py); **11 unit tests passed (`0.43s`)**. DB-backed tests in the 91-test suite errored on setup because local MongoDB `rs0` is currently stopped (`ServerSelectionTimeoutError`); did NOT start MongoDB or run live intents.
-- **Next Action:** Start local MongoDB `rs0` and re-run `pytest -v` (91 tests), then re-run evals against `twiggy_eval` (or move to **Phase 6** minimal UI).
+  - Fixed remaining `#28` & `#30` failures generally (no live evals run):
+    - `#28`: `llm_client.py` now catches `groq.APIError`; `loop.py` emits both `error` and non-empty `token` (saved in history) on `AppError` or unexpected exception, with a final non-empty guard so a turn never ends blank without an error message.
+    - `#30`: `loop.py` runs a constrained `search_restaurants` via MCP when a clear, constraint-bearing order request gets `0` tool calls (keeping ambiguous `"order food"`, vague messages, questions, and browsing at 0 adds/0 auto-searches); `constraints.py` now also extracts `<allergen> free` / `<allergen>-free` phrases (caught by the new `#30` test).
+  - Documented before/after (`26/40`), all 4 baseline groups, and `#28`/`#30` root causes in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
+  - Full test suite (**`93 passed in 51.59s`**) passes against local MongoDB `rs0` (`twiggy_test`).
+- **Next Action:** Re-run evals against `twiggy_eval` (user-initiated) or move to **Phase 6** minimal UI.
 
 ---
 

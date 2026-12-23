@@ -68,3 +68,28 @@ Before these fixes, the 40-intent run achieved **26/40 task success** with **40/
    - Fix: When search returns 0 matches and no candidate exists, prefix honestly that nothing matched those constraints (any alternative is offered, never added).
 
 Covered by fake-LLM tests in `backend/tests/test_agent_baseline40_fixes.py`.
+
+## Phase 7 — Remaining Evals `#28` and `#30`
+
+### 1. Intent `#28` — Empty reply after `1` model call and `1` tool call
+- **Observed (`eval/results/eval_results.jsonl`, `2026-12-23T07:16:51Z`):**
+  - Hyderabad, `"a vegetarian dinner without dairy under 350"`, `model_calls: 1, tool_calls: 1, tokens: 1409, latency_ms: 5875, fallbacks: 0, reply_preview: ""`.
+- **Root cause:**
+  - Step 1 called `search_restaurants` (`model_calls=1, tool_calls=1`). On Step 2, `llm.complete()` raised a non-`RATE_LIMITED` `AppError` (so `eval/run_eval.py` kept `status="completed"` rather than `"rate_limited"`).
+  - In `backend/app/agent/loop.py`, the `except AppError:` branch emitted `event: error` with **no `token` event** and **no saved assistant message**, leaving clients reading `token` events with an empty reply (`""`).
+  - Also, `GroqLLMClient.complete()` only caught `(RateLimitError, APIStatusError)`, not connection/timeout `APIError` exceptions, and `stream_chat_turn()` had no catch-all safe error handler around the turn body.
+- **Fix applied:**
+  - `backend/app/agent/llm_client.py`: catch `groq.APIError` (covers connection/timeout errors), log only model + exception type, and raise `AppError(ErrorCode.INTERNAL_ERROR, ..., 502)`.
+  - `backend/app/agent/loop.py`: emit both `event: error` and a non-empty `event: token` (and persist the message in conversation history) on `AppError` or unexpected exceptions (logging only `type(exc).__name__`), plus a final non-empty guard before emitting `token`. A turn can never end with an empty reply and no error message.
+
+### 2. Intent `#30` — Asked about cuisine without searching (`tool_calls: 0`)
+- **Observed (`eval/results/eval_results.jsonl`, `2026-12-23T07:17:12Z`):**
+  - Chennai, `"jain food, gluten free"`, `model_calls: 1, tool_calls: 0, reply_preview: "Do you have a particular cuisine or dish in mind?"`.
+- **Root cause:**
+  - Two issues found:
+    1. Although `wants_to_order("jain food, gluten free")` was `True`, the model asked a clarifying question with `0` tool calls, so `search_candidates` stayed empty and auto-add never ran.
+    2. While testing `#30`, `_ALLERGY_PHRASE_PATTERNS` in `backend/app/agent/constraints.py` did not match `"<allergen> free"` / `"<allergen>-free"` phrasing (so `"gluten free"` wasn't extracted into `exclude_allergens`).
+- **Fix applied:**
+  - `backend/app/agent/loop.py`: if the user sent a clear, constraint-bearing order request (`wants_to_order(message)` and `has_concrete_constraints`), the cart is empty, and the model called `0` tools (`tool_calls == 0`), code runs `search_restaurants` via MCP with `inject_constraints(...)` so the existing auto-add + single `preview_order` flow proceeds. Ambiguous `"order food"`, vague messages (`"something nice"`), questions (`"what jain food?"`), and browse requests (`"suggest jain food, gluten free"`) still add nothing and do not trigger auto-search.
+  - `backend/app/agent/constraints.py`: added `<allergen>[\s-]+free` pattern mirroring the existing `no/without/avoid/exclude` allergen list.
+- **Verification:** Added `test_eval28_llm_error_after_tool_call_never_ends_empty` and `test_eval30_auto_search_when_clear_order_has_zero_tool_calls` in `backend/tests/test_agent_baseline40_fixes.py`. Full test suite: **`93 passed in 51.59s`** (no live evals run).

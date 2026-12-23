@@ -160,6 +160,7 @@ _ALLERGY_PHRASE_PATTERNS = [
     re.compile(r"\ballergic\s+to\s+([a-z][a-z\s_-]{1,25}?)(?=\s*(?:,|and\b|but\b|please\b|for\b|under\b|in\b|i'm\b|i am\b|$|[.!?]))", re.I),
     re.compile(r"\b([a-z][a-z_-]{1,20})\s+allerg(?:y|ies)\b", re.I),
     re.compile(r"\b(?:no|without|avoid|exclude)\s+(tree\s+nuts?|peanuts?|groundnuts?|dairy|milk|lactose|gluten|wheat|soya?|eggs?|shellfish|prawns?|shrimps?|crab|lobster|fish|machli|macchi|almonds?|cashews?|walnuts?|pistachios?|mustard|sesame|celery|lupin|sulfites?|sulphites?|msg|corn|strawberr(?:y|ies)|kiwi|tomato(?:es)?|mushrooms?|coconut|pineapple|mango|yeast)\b", re.I),
+    re.compile(r"\b(tree\s+nuts?|peanuts?|groundnuts?|dairy|milk|lactose|gluten|wheat|soya?|eggs?|shellfish|prawns?|shrimps?|crab|lobster|fish|machli|macchi|almonds?|cashews?|walnuts?|pistachios?|mustard|sesame|celery|lupin|sulfites?|sulphites?|msg|corn|strawberr(?:y|ies)|kiwi|tomato(?:es)?|mushrooms?|coconut|pineapple|mango|yeast)[\s-]+free\b", re.I),
 ]
 
 
