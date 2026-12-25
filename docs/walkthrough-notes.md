@@ -93,3 +93,27 @@ Covered by fake-LLM tests in `backend/tests/test_agent_baseline40_fixes.py`.
   - `backend/app/agent/loop.py`: if the user sent a clear, constraint-bearing order request (`wants_to_order(message)` and `has_concrete_constraints`), the cart is empty, and the model called `0` tools (`tool_calls == 0`), code runs `search_restaurants` via MCP with `inject_constraints(...)` so the existing auto-add + single `preview_order` flow proceeds. Ambiguous `"order food"`, vague messages (`"something nice"`), questions (`"what jain food?"`), and browse requests (`"suggest jain food, gluten free"`) still add nothing and do not trigger auto-search.
   - `backend/app/agent/constraints.py`: added `<allergen>[\s-]+free` pattern mirroring the existing `no/without/avoid/exclude` allergen list.
 - **Verification:** Added `test_eval28_llm_error_after_tool_call_never_ends_empty` and `test_eval30_auto_search_when_clear_order_has_zero_tool_calls` in `backend/tests/test_agent_baseline40_fixes.py`. Full test suite: **`93 passed in 51.59s`** (no live evals run).
+
+---
+
+## Design Interview Q&A
+
+### 1. Why does the `confirmation_id` live in server code (and MongoDB), not in the prompt?
+- Prompts and LLM reasoning are probabilistic and vulnerable to prompt injection, hallucination, or skipping confirmation steps.
+- By minting `confirmation_id` inside `order_service.preview_order()` — tied to `user_id`, `cart_hash`, `profile_hash`, a 5-minute `expires_at` checked in code, and `used_at: None` — `place_order()` **cannot** execute without a recent verified preview of that exact cart and profile.
+- Consuming it atomically inside one MongoDB transaction prevents double-orders, race conditions (losers receive `CONFIRMATION_INVALID`), stale-cart/price-drift orders, and replay attacks.
+- Over external MCP, this still cannot prove a human pressed "yes" inside Claude Desktop/Cursor, so Genie adds a second layer: the model **never receives `place_order`**, and Python calls it only on a strict affirmative (`"yes"`, `"haan"`) in the very next turn.
+
+### 2. How does the agent decide whether to ask or act?
+- Deterministic rules in `backend/app/agent/constraints.py` and `loop.py` backstop the LLM:
+  - **Never act** on questions (`?`, `what`, `which`, `any`), browsing (`show`, `suggest`, `recommend`, `list`, `options`), vague prompts (`"something nice"`), ambiguous `"order food"` (no concrete constraints), or unsupported allergies (e.g. `mustard` — stops before calling the LLM).
+  - **Ask 1 clarifying question** when there is nothing concrete to search by or an item cannot be resolved (and never silently substitute another dish when a specific query like `"paneer biryani"` returns 0 matches).
+  - **Act (add + preview once, never place)** when `wants_to_order(message)` is `True` (explicit order verb or clear food request with concrete diet/allergen/budget/spice/ETA constraints). If the model forgets to search (`tool_calls == 0` with concrete constraints) or forgets to add after finding safe matches, Python runs the constrained search / picks the best safe match, calls `preview_order` once, and waits for `"yes"`.
+
+### 3. One eval failure and what changed
+- **Baseline 40-intent run (`eval/results/baseline_40.jsonl`):** `26/40` task success, `0` safety violations.
+- **Concrete example (`#30`, Chennai, `"jain food, gluten free"`):** After the first fix batch, `#30` still failed because the model replied `"Do you have a particular cuisine or dish in mind?"` with `0` tool calls instead of searching. While writing the regression test, we also discovered `constraints.py` lacked `<allergen> free` / `<allergen>-free` regex extraction, so `"gluten free"` was not saved into `exclude_allergens`.
+- **What changed (general, not intent-specific):**
+  1. In `backend/app/agent/loop.py`: if `wants_to_order(message)` is `True` **with concrete extracted constraints**, the cart is empty, and `tool_calls == 0`, code runs `search_restaurants` via MCP with `inject_constraints(...)` and lets auto-add + single `preview_order` run. Ambiguous `"order food"`, vague messages, questions, and browse requests still do not search or add.
+  2. In `backend/app/agent/constraints.py`: added `<allergen>[\s-]+free` pattern mirroring the existing `no/without/avoid/exclude` list.
+  3. Verified by `test_eval30_auto_search_when_clear_order_has_zero_tool_calls` (and subsequent rerun `2026-12-23T08:40:37Z` passed with `task_success=true`, `safety_pass=true`, `request_match=true`).

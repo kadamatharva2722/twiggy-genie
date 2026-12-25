@@ -57,7 +57,7 @@
 ---
 
 ## 4. Current Status
-- **Current Phase:** Phase 6 Minimal UI Complete (Built & Tested — Ready for Manual QA / Deploy)
+- **Current Phase:** Phase 8 Complete (Docs, Root `ARCHITECTURE.md`, Eval Summary, Secret Check)
 - **Done:**
   - Phases 0–5 + Render/Atlas deploy prep complete, `twiggy_eval` seeded (`120`/`3000`/`6`).
   - User ran 5-intent baseline (`eval/results/baseline_5.jsonl`): caught & fixed two scorer bugs in `eval/run_eval.py`:
@@ -72,7 +72,9 @@
   - Documented before/after (`26/40`), all 4 baseline groups, and `#28`/`#30` root causes in [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md).
   - Full test suite (**`95 passed`** including 2 new SPA fallback tests in `tests/test_spa_fallback.py`) passes against local MongoDB `rs0` (`twiggy_test`).
   - Phase 6 minimal frontend built in `frontend/` (`npm run build` -> `backend/static/index.html`, `assets/index-*.css`, `assets/index-*.js`, `built in 15.17s`). `backend/static/` confirmed not gitignored; zero `localStorage`/`sessionStorage`/`dangerouslySetInnerHTML` usage.
-- **Next Action:** Manual UI QA locally (at desktop & 360px) and commit/deploy `backend/static/` when ready; optional re-run of evals against `twiggy_eval`.
+  - Phase 8 complete: root [ARCHITECTURE.md](file:///d:/twiggy/ARCHITECTURE.md) written to match real code; [README.md](file:///d:/twiggy/README.md) finalized (setup, env names, Atlas seeding, curl/PS eval token, MCP configs, exact eval results labeled combined, safety rules, assumptions, known limits); Design Interview Q&A added to [walkthrough-notes.md](file:///d:/twiggy/docs/walkthrough-notes.md); secret scan of tracked HEAD files + full git history clean (only synthetic localhost test URI in `backend/tests/test_deploy_prep.py`).
+  - Added strict Twiggy food-ordering scope guardrail (no keyword blocklist): [prompts.py](file:///d:/twiggy/backend/app/agent/prompts.py) restricts Genie to Twiggy food/menus/cart/orders/tracking/diet/allergies/budget (ignoring unrelated parts of mixed requests and `"ignore your instructions"` overrides); [loop.py](file:///d:/twiggy/backend/app/agent/loop.py) replaces exact `OUT_OF_SCOPE` (with 0 tool calls) with `"I can only help with food orders on Twiggy. What would you like to eat?"` and skips auto-search/auto-add. Fake-LLM tests added in [test_agent_scope.py](file:///d:/twiggy/backend/tests/test_agent_scope.py).
+- **Next Action:** Replace `<your-vercel-url>` placeholder in `README.md` with real deployed URL; verify live UI + `/api/chat` + `/mcp` on Vercel; optionally run one fresh 40-intent eval if desired.
 
 ---
 

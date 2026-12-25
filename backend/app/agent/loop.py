@@ -42,6 +42,8 @@ from app.services.guardrails import compute_cart_hash
 logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 8
+OUT_OF_SCOPE_SENTINEL = "OUT_OF_SCOPE"
+OUT_OF_SCOPE_REPLY = "I can only help with food orders on Twiggy. What would you like to eat?"
 
 
 def _sse_event(event: str, payload: dict[str, Any]) -> str:
@@ -471,6 +473,7 @@ async def stream_chat_turn(
             last_tool_error: str | None = None
             empty_retried = False
             auto_alternatives: list[dict[str, Any]] = []
+            is_out_of_scope = False
             final_text = ""
 
             for _step in range(settings.MAX_AGENT_STEPS):
@@ -500,7 +503,11 @@ async def stream_chat_turn(
                         # Rule C: retry ONCE on an empty reply instead of failing immediately.
                         empty_retried = True
                         continue
-                    final_text = text_out
+                    if tool_calls == 0 and text_out.upper() == OUT_OF_SCOPE_SENTINEL:
+                        is_out_of_scope = True
+                        final_text = OUT_OF_SCOPE_REPLY
+                    else:
+                        final_text = text_out
                     break
 
                 # Append assistant tool_calls turn
@@ -648,7 +655,8 @@ async def stream_chat_turn(
             # never called any tool (e.g. asked about cuisine instead of searching),
             # run a constrained search in code so auto-add + preview can proceed.
             if (
-                not cart_changed_in_turn
+                not is_out_of_scope
+                and not cart_changed_in_turn
                 and not search_ran
                 and not search_candidates
                 and tool_calls == 0
@@ -685,7 +693,8 @@ async def stream_chat_turn(
             # and gave enough to search by, but the model only listed options without adding,
             # pick the best safe match from search results, add it, and mention up to 2 alternatives.
             if (
-                not cart_changed_in_turn
+                not is_out_of_scope
+                and not cart_changed_in_turn
                 and wants_to_order(message)
                 and search_candidates
                 and (await _compute_live_cart_hash(db, user.id)) is None
