@@ -6,7 +6,12 @@ from app.errors import AppError, ErrorCode
 
 
 class SlidingWindowRateLimiter:
-    """In-memory per-key sliding-window rate limiter (60-second window)."""
+    """In-memory per-key sliding-window rate limiter (60-second window).
+
+    Note: on serverless platforms (e.g. Vercel), this state is per instance —
+    it resets on cold starts and is not shared across concurrent instances.
+    Use a shared store (such as Redis/Upstash) for global enforcement.
+    """
 
     def __init__(self, window_seconds: float = 60.0) -> None:
         self._window = window_seconds

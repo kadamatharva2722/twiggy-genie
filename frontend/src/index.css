@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-bg: #FFFFFF;
+  --color-sidebar: #F9FAFB;
+  --color-selected: #F0F1F3;
+  --color-border: #E4E6EB;
+  --color-text: #1C1E21;
+  --color-text-secondary: #65676B;
+  --color-accent: #1D56D6;
+  --color-accent-hover: #1746B3;
+  --color-accent-soft: #EEF3FD;
+  --color-success: #15803D;
+  --color-success-soft: #F0FDF4;
+  --color-warning: #B45309;
+  --color-warning-soft: #FFFBEB;
+  --color-error: #B91C1C;
+  --color-error-soft: #FEF2F2;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow-x: hidden;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

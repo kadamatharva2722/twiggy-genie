@@ -25,7 +25,7 @@ All safety, diet, allergen, city, open-status, budget, confirmation, and lifecyc
 | **LLM Provider** | Groq free plan (env-configured models + fallback) | Fast inference, OpenAI-compatible tool calling, zero cost. Fake LLM used in unit tests. | Paid OpenAI/Anthropic APIs (violates free-plan constraint). |
 | **Password Hashing** | Argon2 (`argon2-cffi`, Argon2id) | Memory-hard, modern OWASP recommendation (`A1`). | bcrypt/PBKDF2 (older; weaker memory-hardness), SHA-256 (insecure for passwords). |
 | **Tokens** | `secrets.token_urlsafe(32)` + SHA-256 hash stored in MongoDB | Opaque, revocable, zero secret exposure on DB leak (`A2`). | Stateless JWT (harder to revoke immediately on logout/eval cleanup). |
-| **Deployment** | One deployed service (container / PaaS, e.g. Render or Railway **Proposed**) | Single URL for web UI, `/api`, and `/mcp`; zero cross-origin cookie headaches; simple free/low-cost hosting. | Separate frontend/backend services (adds CORS cookie complexity and extra deploy surface). |
+| **Deployment** | Vercel Python/FastAPI serverless (**Root Directory = `backend`**); `Dockerfile` kept for optional container deploys | Native FastAPI + ASGI `lifespan` + stateless `/mcp`; single project URL with zero-config `app.main:app` entrypoint. | Stateful long-running sessions (incompatible with serverless scaling; MCP uses `stateless_http=True`). |
 
 ---
 
@@ -1005,9 +1005,21 @@ elapsed = (now_utc - order.placed_at_utc).total_seconds() * settings.SIM_SPEED
 
 ## 16. Deployment & Environment Variables
 
-- **Build (Single Service `Dockerfile`):**
-  1. Stage 1 (`node:20-alpine`): `npm ci && npm run build` inside `frontend/`.
-  2. Stage 2 (`python:3.12-slim`): install `backend/` dependencies, copy `backend/app` and built `frontend/dist`, run `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+### Vercel (Primary Target — Root Directory = `backend`)
+- **Entrypoint:** `backend/pyproject.toml` sets `requires-python = ">=3.12"` and `[tool.vercel] entrypoint = "app.main:app"`. (Vercel supports Python 3.12 default, 3.13, 3.14, 3.15 — **3.11 is not supported**; local dev is 3.11, and all runtime dependencies declare `Requires-Python` compatible with 3.12+.)
+- **Dependencies:** Runtime packages live in `backend/requirements.txt` (including pinned `httpx2==2.18.1` for `app/agent/mcp_client.py`). Test-only packages (`pytest`, `pytest-asyncio`, `httpx`) live in `backend/requirements-dev.txt`.
+- **Bundle exclusions:** `backend/vercel.json` sets `functions["app/main.py"].excludeFiles` to `"{tests/**,data/**,scripts/**,.pytest_cache/**}"`. Nothing in `backend/app/` reads `backend/data/` at runtime (only `scripts/seed.py` does).
+- **MCP lifespan & stateless `/mcp`:** `app/mcp_server/server.py` runs `stateless_http=True`, and `app/main.py` enters `mcp_server.session_manager.run()` once in FastAPI's top-level `lifespan` (runs once per cold-started serverless instance; keep teardown lightweight for Vercel's **500 ms** `SIGTERM` window).
+- **Genie → `/mcp` self-call:** No `127.0.0.1:8000` server exists on Vercel, so `MCP_SERVER_URL` must be set to `https://<your-project>.vercel.app/mcp` and `MCP_ALLOWED_HOSTS` must include `<your-project>.vercel.app`. If Vercel **Deployment Protection** is enabled, disable/bypass it for `/mcp` so `/api/chat` can call it.
+- **Client IP & rate limits:** Vercel overwrites `X-Forwarded-For` with the true public client IP. Set `TRUSTED_PROXY_HOPS=1` so `get_client_ip()` selects `parts[-1]`. Note that `backend/app/rate_limit.py` is **in-memory per serverless instance** (resets on cold starts and is not shared across concurrent instances).
+- **Serving the React UI (Phase 6) from the same Vercel project:** Because Vercel Root Directory is currently `backend`, a sibling `frontend/` directory is outside the default `backend/` build root. Two supported paths when Phase 6 is built:
+  1. **Keep Root Directory = `backend`:** build `frontend/` into `backend/static/` (via CI or pre-deploy build step) and mount it from FastAPI (`StaticFiles` + SPA fallback). Our `excludeFiles` glob intentionally does **not** exclude `static/**` or `assets/**`.
+  2. **Switch Root Directory to repo root (`.`)** *(preferred once `frontend/` exists)*: let Vercel build `frontend/dist` and serve static assets from Vercel's CDN, routing `/api/*` and `/mcp` to FastAPI `backend/app/main.py`.
+
+### Optional Container Build (`Dockerfile` — Kept)
+1. Currently builds backend + `/mcp` + `backend/data` using runtime-only `backend/requirements.txt` and runs `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` as non-root `appuser`.
+2. Can be extended in Phase 6 to a multi-stage Node + Python build if deploying via containers.
+
 - **Environment variables:**
 
 | Variable | Required | Default | Purpose |
@@ -1024,9 +1036,9 @@ elapsed = (now_utc - order.placed_at_utc).total_seconds() * settings.SIM_SPEED
 | `COOKIE_SECURE` | No | `true` in prod | `Secure` flag on session cookie. |
 | `CORS_ORIGINS` | No | `http://localhost:5173` | Allowed origins for local Vite dev. |
 | `PUBLIC_BASE_URL` | No | `http://localhost:8000` | Used in Connect AI App copy-paste MCP snippets. |
-| `MCP_SERVER_URL` | No | `http://127.0.0.1:8000/mcp` | Target `/mcp` URL used by Genie's internal MCP client. |
+| `MCP_SERVER_URL` | No | `http://127.0.0.1:8000/mcp` | Target `/mcp` URL used by Genie's internal MCP client (set to public `https://<app>.vercel.app/mcp` on Vercel). |
 | `MCP_ALLOWED_HOSTS` | No | `127.0.0.1,localhost,[::1]` | Allowed `Host` headers for MCP `TransportSecuritySettings` (each entry auto-allows bare host and `host:*`). |
-| `TRUSTED_PROXY_HOPS` | No | `0` | Number of trusted reverse proxies for `X-Forwarded-For` rightmost-hop client IP extraction (verify on Render before setting). |
+| `TRUSTED_PROXY_HOPS` | No | `0` | Number of trusted reverse proxies for `X-Forwarded-For` rightmost-hop client IP extraction (set to `1` on Vercel). |
 | `SESSION_TTL_HOURS` *(Proposed)* | No | `168` | Web session lifetime. |
 | `MCP_TOKEN_TTL_DAYS` *(Proposed)* | No | `30` | User MCP bearer token lifetime. |
 | `EVAL_TOKEN_TTL_HOURS` *(Proposed)* | No | `24` | Eval token lifetime. |
@@ -1057,7 +1069,7 @@ elapsed = (now_utc - order.placed_at_utc).total_seconds() * settings.SIM_SPEED
 
 1. **Human-yes proof over external MCP:** Server proves a valid `preview_order` occurred within 5 minutes for the exact cart and user (and `confirm_high_value=true` above Rs 2000), not that a human clicked yes inside Claude Desktop/Cursor.
 2. **Fish allergy matching:** Because the dataset lacks a `"fish"` allergen tag, name matching can produce rare false positives (unrelated words if careless, mitigated via word boundaries) or false negatives (regional dish names outside the keyword list).
-3. **In-memory rate limiter (**Proposed**):** Resets on restart and is per-process — fine for a single deployed instance; would move to Redis for multi-replica scaling.
+3. **In-memory rate limiter:** Resets on cold start/restart and is **per serverless instance** — not shared across concurrent Vercel instances. Move to a shared store (e.g., Redis/Upstash) for global multi-instance enforcement.
 4. **Groq free-tier rate limits:** Burst traffic or large eval runs can trigger HTTP `429`; mitigated by model fallback and resumable eval checkpoints.
 5. **Simulated order lifecycle & city-centre location:** No real payment, dispatch, GPS tracking, or dynamic rider ETA; travel distance uses straight-line haversine at 25 km/h from city centre (unless user updates address coordinates — **Proposed** geocoding not included).
 6. **No group orders:** Single-owner carts only by design.

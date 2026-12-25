@@ -8,14 +8,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app/backend
 
-# Install pinned backend dependencies (no motor)
+# Install pinned runtime-only backend dependencies (no motor; tests are in requirements-dev.txt)
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 
-# Copy backend code, scripts, and read-only dataset
+# Copy backend code, scripts, read-only dataset, and pre-built SPA static bundle
 COPY backend/app /app/backend/app
 COPY backend/scripts /app/backend/scripts
 COPY backend/data /app/backend/data
+COPY backend/static /app/backend/static
 
 # Run as non-root user
 RUN useradd --create-home --shell /bin/bash appuser \
