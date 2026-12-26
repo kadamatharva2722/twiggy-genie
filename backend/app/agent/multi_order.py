@@ -59,14 +59,53 @@ def is_order_both(text: str) -> bool:
     return normalize_phrase(text) in _ORDER_BOTH_PHRASES
 
 
-def is_keep_cart(text: str) -> bool:
-    return normalize_phrase(text) in _KEEP_CART_PHRASES
+def is_keep_cart(text: str, current_cart_items: list[dict[str, Any]] | None = None) -> bool:
+    norm = normalize_phrase(text)
+    if norm in _KEEP_CART_PHRASES:
+        return True
+    if current_cart_items and norm.startswith("keep "):
+        rest = re.sub(r"^my\s+", "", norm[len("keep "):].strip()).strip()
+        for it in current_cart_items:
+            if normalize_phrase(str(it.get("name", ""))) == rest:
+                return True
+    return False
 
 
-def conflict_suggestions(conflict: dict[str, Any]) -> list[str]:
+def keep_cart_label(current_cart_items: list[dict[str, Any]] | None = None) -> str:
+    if current_cart_items and len(current_cart_items) == 1:
+        name = str(current_cart_items[0].get("name", "")).strip()
+        if name:
+            label = f"Keep my {name}"
+            if len(label) <= 80:
+                return label
+    return "Keep my cart"
+
+
+def replace_conflict_label(
+    conflict: dict[str, Any],
+    current_cart_items: list[dict[str, Any]] | None = None,
+) -> str:
+    new_name = str(conflict.get("name", "")).strip()
+    new_rest = str(conflict.get("restaurant_name", "")).strip()
+    if current_cart_items and len(current_cart_items) == 1 and new_rest:
+        old_name = str(current_cart_items[0].get("name", "")).strip()
+        full = f"Replace {old_name} with {new_name} from {new_rest}"
+        if len(full) <= 80:
+            return full
+    if new_rest:
+        with_rest = f"Replace with {new_name} from {new_rest}"
+        if len(with_rest) <= 80:
+            return with_rest
+    return f"Replace with {new_name}"
+
+
+def conflict_suggestions(
+    conflict: dict[str, Any],
+    current_cart_items: list[dict[str, Any]] | None = None,
+) -> list[str]:
     return [
-        f"Replace with {conflict['name']}",
-        "Keep my cart",
+        replace_conflict_label(conflict, current_cart_items),
+        keep_cart_label(current_cart_items),
         "Order both, one by one",
     ]
 
@@ -78,13 +117,32 @@ def match_replace_button(
     next_order: dict[str, Any] | None,
 ) -> str | None:
     norm = normalize_phrase(text)
-    if not norm.startswith("replace with "):
+    if not norm.startswith("replace "):
         return None
-    target = norm[len("replace with "):].strip()
-    if pending_conflict and normalize_phrase(str(pending_conflict.get("name", ""))) == target:
-        return "conflict"
-    if next_order and normalize_phrase(str(next_order.get("name", ""))) == target:
-        return "next_order"
+    # Accept:
+    # - "replace with <dish>" / "replace with <dish> from <rest>"
+    # - "replace <old> with <dish>" / "replace <old> with <dish> from <rest>"
+    # - "replace cart with <dish> from <rest>"
+    if " with " not in norm:
+        return None
+    rhs = norm.split(" with ", 1)[1].strip()
+    if not rhs:
+        return None
+    dish_part = rhs
+    rest_part: str | None = None
+    if " from " in rhs:
+        dish_part, rest_part = (p.strip() for p in rhs.split(" from ", 1))
+
+    if pending_conflict:
+        c_dish = normalize_phrase(str(pending_conflict.get("name", "")))
+        c_rest = normalize_phrase(str(pending_conflict.get("restaurant_name", "")))
+        if c_dish == dish_part and (rest_part is None or not c_rest or rest_part == c_rest):
+            return "conflict"
+    if next_order:
+        n_dish = normalize_phrase(str(next_order.get("name", "")))
+        n_rest = normalize_phrase(str(next_order.get("restaurant_name", "")))
+        if n_dish == dish_part and (rest_part is None or not n_rest or rest_part == n_rest):
+            return "next_order"
     return None
 
 
@@ -104,7 +162,7 @@ def mentions_saved_next_order(text: str, next_order: dict[str, Any] | None) -> b
     norm = normalize_phrase(text)
     if norm in _PREVIEW_PHRASES or norm in _ORDER_BOTH_PHRASES or norm in _KEEP_CART_PHRASES:
         return False
-    if norm.startswith("replace with "):
+    if norm.startswith("replace ") or " also" in f" {norm}" or norm.startswith("also "):
         return False
     msg_toks = _dish_tokens(text)
     if not msg_toks:

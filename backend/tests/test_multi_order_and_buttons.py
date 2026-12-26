@@ -220,8 +220,8 @@ async def test_butter_chicken_and_egg_fried_rice_full_flow_and_buttons(
             [c async for c in stream_chat_turn(test_db, user, message="also add egg fried rice", conversation_id=conv_id, llm_client=llm_efr, mcp_url=mcp_url)]
         )
         assert dict(ev2)["suggestions"]["items"] == [
-            "Replace with Egg Fried Rice",
-            "Keep my cart",
+            "Replace Butter Chicken with Egg Fried Rice from Wok Express",
+            "Keep my Butter Chicken",
             "Order both, one by one",
         ]
         # Cart stayed untouched (Butter Chicken)
@@ -269,20 +269,20 @@ async def test_butter_chicken_and_egg_fried_rice_full_flow_and_buttons(
         assert dict(ev7)["order"]["order"]["items"][0]["name"] == "Butter Chicken"
         assert await test_db["orders"].count_documents({"user_id": user.id}) == 2
 
-        # --- Test "Keep my cart" button ---
+        # --- Test "Keep my Butter Chicken" button ---
         await cart_service.add_to_cart(test_db, user, dish_id="DMO1", quantity=1)
         llm_cf1 = FakeLLM([LLMResponse(content="", tool_calls=[LLMToolCall(id="c1", name="add_to_cart", arguments_raw='{"dish_id":"DMO2"}')], model="fake-mo")])
         ev_cf1 = _parse_sse([c async for c in stream_chat_turn(test_db, user, message="add egg fried rice", llm_client=llm_cf1, mcp_url=mcp_url)])
         cid_keep = dict(ev_cf1)["done"]["conversation_id"]
-        assert dict(ev_cf1)["suggestions"]["items"][1] == "Keep my cart"
-        ev_keep = _parse_sse([c async for c in stream_chat_turn(test_db, user, message="Keep my cart", conversation_id=cid_keep, llm_client=FakeLLM([]), mcp_url=mcp_url)])
+        assert dict(ev_cf1)["suggestions"]["items"][1] == "Keep my Butter Chicken"
+        ev_keep = _parse_sse([c async for c in stream_chat_turn(test_db, user, message="Keep my Butter Chicken", conversation_id=cid_keep, llm_client=FakeLLM([]), mcp_url=mcp_url)])
         assert dict(ev_keep)["preview"]["items"][0]["name"] == "Butter Chicken"
 
-        # --- Test "Replace with Egg Fried Rice" button ---
+        # --- Test "Replace Butter Chicken with Egg Fried Rice from Wok Express" button ---
         llm_cf2 = FakeLLM([LLMResponse(content="", tool_calls=[LLMToolCall(id="c2", name="add_to_cart", arguments_raw='{"dish_id":"DMO2"}')], model="fake-mo")])
         ev_cf2 = _parse_sse([c async for c in stream_chat_turn(test_db, user, message="add egg fried rice", conversation_id=cid_keep, llm_client=llm_cf2, mcp_url=mcp_url)])
-        assert dict(ev_cf2)["suggestions"]["items"][0] == "Replace with Egg Fried Rice"
-        ev_rep = _parse_sse([c async for c in stream_chat_turn(test_db, user, message="Replace with Egg Fried Rice", conversation_id=cid_keep, llm_client=FakeLLM([]), mcp_url=mcp_url)])
+        assert dict(ev_cf2)["suggestions"]["items"][0] == "Replace Butter Chicken with Egg Fried Rice from Wok Express"
+        ev_rep = _parse_sse([c async for c in stream_chat_turn(test_db, user, message="Replace Butter Chicken with Egg Fried Rice from Wok Express", conversation_id=cid_keep, llm_client=FakeLLM([]), mcp_url=mcp_url)])
         assert dict(ev_rep)["preview"]["items"][0]["name"] == "Egg Fried Rice"
 
         # --- Test queued second order unavailable (restaurant closed before first "yes") ---

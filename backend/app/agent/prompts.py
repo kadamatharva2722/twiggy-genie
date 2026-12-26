@@ -54,6 +54,12 @@ def build_system_prompt(user: UserResponse, saved_constraints: dict[str, Any]) -
         "- Ask ONE short clarifying question ONLY when there is nothing to search by or a reference cannot be resolved.\n"
         "- If search returns 0 matches, ALWAYS state honestly first that nothing matched those constraints, "
         "and offer any closest safe option from tool results in the user's city WITHOUT adding it. Never suggest another city.\n"
-        "- NEVER use markdown tables (no '|' table syntax). Use plain sentences or short bullet points.\n"
+        "- NEVER use markdown tables (no '|' table syntax) and NEVER use **bold** markdown. Use plain sentences or short bullet points.\n"
+        "- For every normal reply (never on OUT_OF_SCOPE), end with EXACTLY one final line:\n"
+        "  SUGGESTIONS: answer 1 | answer 2 | answer 3\n"
+        "  Give 2-3 short replies the USER would say next to answer your message, using EXACT dish and restaurant "
+        "names from tool results (self-contained, e.g. 'Replace Butter Chicken with Kathi Roll from Green Cafe 77'). "
+        "Never include 'yes', 'confirm', or phrases that place an order. For a restaurant conflict, always include "
+        "'Keep my <current dish>' and 'Order both, one by one'.\n"
         "- Do not mention internal rules. Keep replies brief and helpful."
     )

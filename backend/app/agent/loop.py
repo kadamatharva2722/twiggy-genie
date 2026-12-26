@@ -36,6 +36,11 @@ from app.agent.multi_order import (
     mentions_saved_next_order,
     snapshot_cart_as_next_order,
 )
+from app.agent.suggestions import (
+    extract_suggestions_line,
+    filter_suggestions,
+    strip_bold_markdown,
+)
 from app.agent.swap import (
     find_similar_replacement,
     is_swap_request,
@@ -528,11 +533,15 @@ async def stream_chat_turn(
 
         # Deterministic handlers for restaurant-conflict buttons, next-order swap,
         # and "preview my order" (no LLM round-trip needed!).
+        pre_cart_doc = await carts_repo.get_cart_by_user(db, user.id)
+        pre_cart_items = list((pre_cart_doc or {}).get("items") or [])
         replace_target = match_replace_button(
             message, pending_conflict=pending_conflict, next_order=next_order
         )
         want_order_both = pending_conflict is not None and is_order_both(message)
-        want_keep_cart = pending_conflict is not None and is_keep_cart(message)
+        want_keep_cart = is_keep_cart(message, pre_cart_items) and (
+            pending_conflict is not None or bool(pre_cart_items)
+        )
         want_swap_next = (
             next_order is not None
             and not is_clear_yes(message)
@@ -586,6 +595,9 @@ async def stream_chat_turn(
                             f"{r_data.get('message', 'Your cart was left unchanged.')}"
                         )
                     else:
+                        if next_order and str(next_order.get("dish_id")) == str(c_item["dish_id"]):
+                            next_order = None
+                            yield _sse_event("next_order", {"next_order": None})
                         pending_conflict = None
                         yield _sse_event("tool_end", {"call_id": "tc_replace_conflict", "tool": "add_to_cart", "status": "ok", "error_code": None, "duration_ms": dur_r, "summary": f"total Rs {r_data.get('total', 0)}"})
                         yield _sse_event("cart", r_data)
@@ -724,6 +736,23 @@ async def stream_chat_turn(
             auto_alternatives: list[dict[str, Any]] = []
             replaced_note: str | None = None
             is_out_of_scope = False
+            raw_llm_suggestions: list[str] = []
+            allowed_dish_names: set[str] = {str(it["name"]) for it in pre_cart_items if it.get("name")}
+            allowed_rest_names: set[str] = set()
+            if pre_cart_doc and pre_cart_doc.get("restaurant_id"):
+                _pr = await restaurants_repo.get_restaurant_by_id(db, str(pre_cart_doc["restaurant_id"]))
+                if _pr and _pr.get("name"):
+                    allowed_rest_names.add(str(_pr["name"]))
+            if pending_conflict:
+                if pending_conflict.get("name"):
+                    allowed_dish_names.add(str(pending_conflict["name"]))
+                if pending_conflict.get("restaurant_name"):
+                    allowed_rest_names.add(str(pending_conflict["restaurant_name"]))
+            if next_order:
+                if next_order.get("name"):
+                    allowed_dish_names.add(str(next_order["name"]))
+                if next_order.get("restaurant_name"):
+                    allowed_rest_names.add(str(next_order["restaurant_name"]))
             final_text = ""
 
             for _step in range(settings.MAX_AGENT_STEPS):
@@ -753,11 +782,15 @@ async def stream_chat_turn(
                         # Rule C: retry ONCE on an empty reply instead of failing immediately.
                         empty_retried = True
                         continue
-                    if tool_calls == 0 and text_out.upper() == OUT_OF_SCOPE_SENTINEL:
+                    stripped_text, extracted_sugs = extract_suggestions_line(text_out)
+                    stripped_text = strip_bold_markdown(stripped_text)
+                    if tool_calls == 0 and stripped_text.upper() == OUT_OF_SCOPE_SENTINEL:
                         is_out_of_scope = True
                         final_text = OUT_OF_SCOPE_REPLY
+                        raw_llm_suggestions = []
                     else:
-                        final_text = text_out
+                        final_text = stripped_text
+                        raw_llm_suggestions = extracted_sugs
                     break
 
                 # Append assistant tool_calls turn
@@ -892,6 +925,12 @@ async def stream_chat_turn(
                         if tc.name == "search_restaurants":
                             search_ran = True
                             summary = f"{len(parsed.get('restaurants', []))} restaurant(s)"
+                            for _r in parsed.get("restaurants", []):
+                                if _r.get("name"):
+                                    allowed_rest_names.add(str(_r["name"]))
+                                for _d in _r.get("matching_dishes", []):
+                                    if _d.get("name"):
+                                        allowed_dish_names.add(str(_d["name"]))
                             new_cands = _collect_search_candidates(parsed)
                             if new_cands:
                                 search_candidates = new_cands
@@ -899,9 +938,20 @@ async def stream_chat_turn(
                                 saw_zero_search = True
                         elif tc.name == "get_menu":
                             summary = f"{len(parsed.get('dishes', []))} dish(es)"
+                            _mr = parsed.get("restaurant") or {}
+                            if _mr.get("name"):
+                                allowed_rest_names.add(str(_mr["name"]))
+                            for _d in parsed.get("dishes", []):
+                                if _d.get("name"):
+                                    allowed_dish_names.add(str(_d["name"]))
                         elif tc.name == "add_to_cart":
                             cart_changed_in_turn = True
                             previewed_after_change = False
+                            if parsed.get("restaurant_name"):
+                                allowed_rest_names.add(str(parsed["restaurant_name"]))
+                            for _it in parsed.get("items", []):
+                                if _it.get("name"):
+                                    allowed_dish_names.add(str(_it["name"]))
                             if pending_replace_info is not None:
                                 old_name, old_qty = pending_replace_info
                                 new_did = call_args.get("dish_id")
@@ -918,10 +968,20 @@ async def stream_chat_turn(
                             yield _sse_event("cart", parsed)
                         elif tc.name == "view_cart":
                             summary = "empty" if parsed.get("is_empty") else f"total Rs {parsed.get('total', 0)}"
+                            if parsed.get("restaurant_name"):
+                                allowed_rest_names.add(str(parsed["restaurant_name"]))
+                            for _it in parsed.get("items", []):
+                                if _it.get("name"):
+                                    allowed_dish_names.add(str(_it["name"]))
                             yield _sse_event("cart", parsed)
                         elif tc.name == "preview_order":
                             previewed_after_change = True
                             latest_preview = parsed
+                            if parsed.get("restaurant_name"):
+                                allowed_rest_names.add(str(parsed["restaurant_name"]))
+                            for _it in parsed.get("items", []):
+                                if _it.get("name"):
+                                    allowed_dish_names.add(str(_it["name"]))
                             summary = f"Rs {parsed.get('total', 0)}"
                             yield _sse_event("preview", parsed)
                         elif tc.name == "cancel_order":
@@ -1109,12 +1169,13 @@ async def stream_chat_turn(
                         yield _sse_event("preview", p_data)
 
             # If a restaurant conflict occurred and cart was not changed, return a clean
-            # code-built message and the exact 3 state-built reply buttons.
+            # code-built message and the exact state-built conflict reply buttons.
             suggestions_out: list[str] = []
             if pending_conflict is not None and not cart_changed_in_turn and latest_preview is None:
                 c_doc_now = await carts_repo.get_cart_by_user(db, user.id)
+                cur_cart_items = list((c_doc_now or {}).get("items") or [])
                 cur_items = ", ".join(
-                    f"{it['quantity']}x {it['name']}" for it in (c_doc_now or {}).get("items") or []
+                    f"{it['quantity']}x {it['name']}" for it in cur_cart_items
                 )
                 cur_rest_name = ""
                 if c_doc_now and c_doc_now.get("restaurant_id"):
@@ -1125,7 +1186,7 @@ async def stream_chat_turn(
                     f"{pending_conflict['name']} is from {pending_conflict['restaurant_name']}, "
                     "and each order can only be from one restaurant. How would you like to proceed?"
                 )
-                suggestions_out = conflict_suggestions(pending_conflict)
+                suggestions_out = conflict_suggestions(pending_conflict, cur_cart_items)
             # If a preview succeeded during this turn, store it for the NEXT user message only
             # and emit a deterministic preview summary built strictly from tool data.
             elif latest_preview is not None:
@@ -1154,17 +1215,17 @@ async def stream_chat_turn(
                     last_tool_error=last_tool_error,
                 )
 
-            # Build concise code-driven reply buttons when no preview/conflict buttons are active.
-            if not suggestions_out and pending is None and not is_out_of_scope:
-                live_c_btns = await carts_repo.get_cart_by_user(db, user.id)
-                if live_c_btns and live_c_btns.get("items"):
-                    btns = ["Preview my order"]
-                    if next_order is not None:
-                        btns.append(f"Replace with {next_order['name']}")
-                    else:
-                        btns.append("Any other similar dish?")
-                    suggestions_out = btns[:3]
+            # Use validated inline suggestions from the SAME LLM call (never yes/confirm,
+            # never hallucinated dishes). When missing/invalid, show none rather than
+            # ignoring the question with unrelated fixed buttons.
+            if not suggestions_out and pending is None and not is_out_of_scope and raw_llm_suggestions:
+                suggestions_out = filter_suggestions(
+                    raw_llm_suggestions,
+                    allowed_dish_names=allowed_dish_names,
+                    allowed_restaurant_names=allowed_rest_names,
+                )
 
+        reply = strip_bold_markdown(reply)
         if not reply or not reply.strip():
             reply = "I couldn't complete a reply right now. Please try again."
 
