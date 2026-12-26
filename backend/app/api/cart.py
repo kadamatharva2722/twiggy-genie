@@ -37,6 +37,7 @@ async def add_cart_item(
         quantity=payload.quantity,
         mode=payload.mode,
         replace_cart=payload.replace_cart,
+        replace_dish_id=payload.replace_dish_id,
         diet=payload.diet,
         exclude_allergens=payload.exclude_allergens,
         max_total=payload.max_total,

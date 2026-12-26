@@ -37,6 +37,7 @@ export default function ChatPage({ user, onLogout }) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [pendingPreview, setPendingPreview] = useState(null);
+  const [nextOrder, setNextOrder] = useState(null);
 
   const [cart, setCart] = useState(null);
   const [cartLoading, setCartLoading] = useState(true);
@@ -127,6 +128,7 @@ export default function ChatPage({ user, onLogout }) {
     syncConversationId(null);
     setMessages([]);
     setPendingPreview(null);
+    setNextOrder(null);
     setChatError(null);
     setLastRetryMessage(null);
   };
@@ -150,6 +152,7 @@ export default function ChatPage({ user, onLogout }) {
         })),
       );
       setPendingPreview(conv.pending_confirmation || null);
+      setNextOrder(conv.next_order || null);
       refreshCart();
     } catch (err) {
       setChatError({ code: err.code, message: err.message });
@@ -198,6 +201,7 @@ export default function ChatPage({ user, onLogout }) {
           tools: [],
           preview: null,
           previewStatus: 'active',
+          suggestions: [],
         },
       ]);
 
@@ -257,6 +261,13 @@ export default function ChatPage({ user, onLogout }) {
             } else if (eventName === 'cart') {
               setCart(payload);
               setCartError(null);
+            } else if (eventName === 'next_order') {
+              setNextOrder(payload.next_order || null);
+            } else if (eventName === 'suggestions') {
+              const items = Array.isArray(payload.items) ? payload.items : [];
+              setMessages((prev) =>
+                prev.map((m) => (m.id === assistantMsgId ? { ...m, suggestions: items } : m)),
+              );
             } else if (eventName === 'preview') {
               sawNewPreview = true;
               setPendingPreview({
@@ -436,6 +447,7 @@ export default function ChatPage({ user, onLogout }) {
   const activePreviewId = [...messages]
     .reverse()
     .find((m) => m.preview && m.previewStatus === 'active')?.id;
+  const latestMessageId = messages.length > 0 ? messages[messages.length - 1].id : null;
 
   const mobileHeader = (
     <header className="flex shrink-0 items-center justify-between border-b border-borderline bg-canvas px-3 py-2.5 lg:hidden">
@@ -472,6 +484,7 @@ export default function ChatPage({ user, onLogout }) {
         </h2>
         <CartPanel
           cart={cart}
+          nextOrder={nextOrder}
           loading={cartLoading}
           busy={cartBusy || sending}
           error={cartError}
@@ -566,7 +579,7 @@ export default function ChatPage({ user, onLogout }) {
                         ) : sending && msg.id === messages[messages.length - 1]?.id ? (
                           <div className="inline-flex items-center gap-2 text-sm text-muted">
                             <Loader2 className="h-4 w-4 animate-spin text-accent" aria-hidden="true" />
-                            Thinking...
+                            Thinking…
                           </div>
                         ) : null}
                         {msg.preview ? (
@@ -583,6 +596,24 @@ export default function ChatPage({ user, onLogout }) {
                             onConfirm={() => sendMessage('yes', { isConfirmAction: true })}
                             onCancel={() => sendMessage('no', { isConfirmAction: true })}
                           />
+                        ) : null}
+                        {msg.id === latestMessageId &&
+                        Array.isArray(msg.suggestions) &&
+                        msg.suggestions.length > 0 &&
+                        !(msg.preview && msg.id === activePreviewId) ? (
+                          <div className="mt-2.5 flex flex-wrap gap-2">
+                            {msg.suggestions.map((label) => (
+                              <button
+                                key={label}
+                                type="button"
+                                disabled={sending}
+                                onClick={() => sendMessage(label)}
+                                className="rounded-full border border-borderline bg-canvas px-3.5 py-1.5 text-xs font-medium text-ink transition hover:bg-selected disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
                         ) : null}
                       </div>
                     );

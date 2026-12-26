@@ -71,6 +71,23 @@ class TwiggyMCPServer(MCPServer):
             subscriptions=self._subscriptions,
         )
         try:
+            # Reject explicit JSON null for quantity (omitting quantity is allowed to default to 1
+            # or keep the replaced dish's quantity when replace_dish_id is provided).
+            if (
+                params.name == "add_to_cart"
+                and params.arguments
+                and "quantity" in params.arguments
+                and params.arguments["quantity"] is None
+            ):
+                payload = {
+                    "code": ErrorCode.INVALID_INPUT.value,
+                    "message": "Invalid arguments for field(s): quantity.",
+                    "hint": hint_for_error(ErrorCode.INVALID_INPUT),
+                }
+                return CallToolResult(
+                    content=[TextContent(type="text", text=json.dumps(payload))],
+                    is_error=True,
+                )
             return await self.call_tool(params.name, params.arguments or {}, context)
         except MCPError:
             raise
@@ -222,18 +239,21 @@ def build_mcp_server() -> TwiggyMCPServer:
     @mcp.tool(
         name="add_to_cart",
         description=(
-            "Add, update, or remove a dish in the authenticated user's cart using its exact dish_id. "
-            "Only dish_id is required (quantity defaults to 1, mode to 'add'). Quantity must be "
-            "1-50 (0 only allowed with mode='set' to remove). Checks diet, allergens (including "
-            "fish by name), city, open status, single-restaurant cart, and hard max_total budget. "
-            "Tightened diet/allergen constraints persist even if the add is blocked."
+            "Add, update, remove, or atomically swap a dish in the authenticated user's cart using "
+            "exact dish_id. Only dish_id is required (quantity defaults to 1, or keeps the replaced "
+            "dish's quantity when replace_dish_id is set). Quantity must be 1-50 (0 only allowed "
+            "with mode='set' to remove). Use replace_dish_id to swap one dish atomically while "
+            "keeping all other items. Checks diet, allergens (including fish by name), city, open "
+            "status, single-restaurant cart, and hard max_total budget. If a swap fails, the old "
+            "cart stays unchanged. Tightened diet/allergen constraints persist even if blocked."
         ),
     )
     async def add_to_cart(
         dish_id: str,
-        quantity: StrictInt = 1,
+        quantity: StrictInt | None = None,
         mode: Literal["add", "set"] = "add",
         replace_cart: StrictBool = False,
+        replace_dish_id: str | None = None,
         diet: str | None = None,
         exclude_allergens: list[str] | None = None,
         max_total: StrictInt | None = None,
@@ -247,6 +267,7 @@ def build_mcp_server() -> TwiggyMCPServer:
                 quantity=quantity,
                 mode=mode,
                 replace_cart=replace_cart,
+                replace_dish_id=replace_dish_id,
                 diet=diet,
                 exclude_allergens=exclude_allergens,
                 max_total=max_total,

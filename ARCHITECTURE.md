@@ -86,8 +86,10 @@ backend/
       constraints.py        # extracts diet, known/unchecked allergies (incl. <allergen>-free), budget, spice, ETA
       llm_client.py         # GroqLLMClient (429 retry + fallback; catches APIError safely)
       mcp_client.py         # AGENT_ALLOWED_TOOLS (7 tools, never place_order), compact results
-      prompts.py            # compact system prompt (untrusted data, no markdown tables, alternatives)
-      loop.py               # stream_chat_turn (SSE, yes-gate, auto-search/add, preview once, non-empty error guard)
+      prompts.py            # compact system prompt (scope, untrusted data, atomic swap, no tables)
+      swap.py               # resolves target item + finds safe similar replacement (same-rest first)
+      multi_order.py        # conflict buttons, "Order both, one by one", next_order swap, "preview my order"
+      loop.py               # stream_chat_turn (SSE incl. next_order + suggestions, yes-gate, OUT_OF_SCOPE, swap)
   data/                     # 120 restaurants, 3000 dishes, 40 intents (excluded from Vercel bundle)
   scripts/
     seed.py                 # idempotent DB seeder preserving R001.., D0001..
@@ -177,7 +179,7 @@ Every restaurant query applies `NO_DESCRIPTION_PROJECTION = {"description": 0}` 
 |---|---|---|
 | `search_restaurants` | *(none)* | `query`, `cuisine`, `diet`, `max_price`, `min_rating`, `max_eta`, `min_spice`, `max_spice`, `exclude_allergens`, `open_only=true`, `limit=5` (max `10`) |
 | `get_menu` | `restaurant_id` | `diet`, `exclude_allergens`, `max_price`, `min_spice`, `max_spice`, `query` |
-| `add_to_cart` | `dish_id` | `quantity=1`, `mode="add"`, `replace_cart=false`, `diet`, `exclude_allergens`, `max_total` |
+| `add_to_cart` | `dish_id` | `quantity` (defaults to `1`, or inherits replaced dish qty; explicit `null` rejected), `mode="add"`, `replace_cart=false`, `replace_dish_id`, `diet`, `exclude_allergens`, `max_total` |
 | `view_cart` | *(none)* | — |
 | `preview_order` | *(none)* | `diet`, `exclude_allergens`, `max_total` |
 | `place_order` | `confirmation_id` | `confirm_high_value=false` |

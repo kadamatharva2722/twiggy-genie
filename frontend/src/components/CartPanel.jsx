@@ -1,8 +1,18 @@
-import { AlertTriangle, Minus, Plus, ShoppingBag, Trash2 } from 'lucide-react';
+import { AlertTriangle, Clock, Minus, Plus, ShoppingBag, Trash2 } from 'lucide-react';
 import StatusBanner from './StatusBanner';
+
+function nextOrderLabel(nextOrder) {
+  if (!nextOrder) return null;
+  const extras = Array.isArray(nextOrder.extra_items) ? nextOrder.extra_items : [];
+  if (extras.length > 0) {
+    return `${nextOrder.name}, ${extras.map((it) => it.name).join(', ')}`;
+  }
+  return nextOrder.name;
+}
 
 export default function CartPanel({
   cart,
+  nextOrder = null,
   loading = false,
   busy = false,
   error = null,
@@ -59,7 +69,6 @@ export default function CartPanel({
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="truncate text-sm font-medium text-ink">{item.name}</div>
-                    <div className="font-mono text-[11px] text-muted">{item.dish_id}</div>
                   </div>
                   <div className="shrink-0 text-sm font-medium text-ink">
                     Rs {item.line_total}
@@ -125,6 +134,15 @@ export default function CartPanel({
           </button>
         </div>
       )}
+
+      {nextOrder ? (
+        <div className="flex items-start gap-2 rounded-2xl border border-accent/25 bg-accent-soft px-3.5 py-2.5 text-xs text-ink">
+          <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+          <span className="min-w-0 break-words">
+            Next order: <span className="font-semibold">{nextOrderLabel(nextOrder)}</span>, not placed yet
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 }

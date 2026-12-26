@@ -28,6 +28,8 @@ class ConversationDetailResponse(BaseModel):
     messages: list[dict[str, Any]]
     saved_constraints: dict[str, Any]
     pending_confirmation: dict[str, Any] | None = None
+    pending_conflict: dict[str, Any] | None = None
+    next_order: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
 

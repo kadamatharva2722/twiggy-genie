@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 
 class CartConstraints(BaseModel):
@@ -14,12 +14,19 @@ class AddCartItemRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     dish_id: str = Field(min_length=1, max_length=40)
-    quantity: StrictInt
+    quantity: StrictInt | None = None
     mode: Literal["add", "set"] = "add"
     replace_cart: bool = False
+    replace_dish_id: str | None = Field(default=None, min_length=1, max_length=40)
     diet: str | None = None
     exclude_allergens: list[str] = Field(default_factory=list)
     max_total: StrictInt | None = None
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_quantity(self) -> "AddCartItemRequest":
+        if "quantity" in self.model_fields_set and self.quantity is None:
+            raise ValueError("quantity must be an integer, not null")
+        return self
 
 
 class UpdateCartItemRequest(BaseModel):

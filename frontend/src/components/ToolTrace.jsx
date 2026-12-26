@@ -1,71 +1,64 @@
-import { useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
+import { AlertCircle, Check, Loader2 } from 'lucide-react';
+
+const TOOL_LABELS = {
+  search_restaurants: { active: 'Searching dishes…', done: 'Searched dishes' },
+  get_menu: { active: 'Searching dishes…', done: 'Searched dishes' },
+  add_to_cart: { active: 'Updating your cart…', done: 'Updated your cart' },
+  view_cart: { active: 'Updating your cart…', done: 'Updated your cart' },
+  preview_order: { active: 'Preparing preview…', done: 'Prepared preview' },
+  place_order: { active: 'Placing your order…', done: 'Placed your order' },
+  track_order: { active: 'Checking your order…', done: 'Checked your order' },
+  cancel_order: { active: 'Cancelling your order…', done: 'Cancelled your order' },
+};
+
+const DEFAULT_LABEL = { active: 'Thinking…', done: 'Done' };
+
+function labelFor(toolName, running) {
+  const entry = TOOL_LABELS[toolName] || DEFAULT_LABEL;
+  return running ? entry.active : entry.done;
+}
 
 export default function ToolTrace({ tools }) {
   if (!tools || tools.length === 0) return null;
+
+  // Hide recoverable CART_CONFLICT steps so they never appear as errors to the user.
+  const visible = tools.filter(
+    (item) => !(item.status === 'error' && item.error_code === 'CART_CONFLICT'),
+  );
+  if (visible.length === 0) return null;
+
   return (
-    <div className="mb-2 flex flex-col gap-1.5">
-      {tools.map((tool, idx) => (
-        <ToolTraceItem key={tool.call_id || `${tool.tool}-${idx}`} item={tool} />
+    <div className="mb-2 flex flex-col gap-1.5" aria-live="polite">
+      {visible.map((tool, idx) => (
+        <ToolTraceItem key={tool.call_id || idx} item={tool} />
       ))}
     </div>
   );
 }
 
 function ToolTraceItem({ item }) {
-  const [open, setOpen] = useState(false);
   const running = item.status === 'running';
   const failed = item.status === 'error';
-
-  const pillClasses = failed
-    ? 'bg-danger-soft border-danger/25 text-danger'
-    : 'bg-sidebar border-borderline text-muted';
+  const text = failed ? 'Couldn’t finish that step' : labelFor(item.tool, running);
 
   return (
     <div className="max-w-full">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition hover:bg-selected ${pillClasses}`}
+      <div
+        className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+          failed
+            ? 'border-borderline bg-sidebar text-muted'
+            : 'border-borderline bg-sidebar text-muted'
+        }`}
       >
-        {open ? (
-          <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
-        )}
         {running ? (
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" aria-hidden="true" />
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
         ) : failed ? (
-          <X className="h-3 w-3 shrink-0 text-danger" aria-hidden="true" />
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden="true" />
         ) : (
-          <Check className="h-3 w-3 shrink-0 text-ok" aria-hidden="true" />
+          <Check className="h-3.5 w-3.5 shrink-0 text-ok" aria-hidden="true" />
         )}
-        <span className="truncate font-mono">{item.tool}</span>
-        {failed && item.error_code ? (
-          <span className="shrink-0 font-mono text-[11px]">{item.error_code}</span>
-        ) : null}
-        {!running && item.summary ? (
-          <span className="truncate text-muted">· {item.summary}</span>
-        ) : null}
-        {!running && typeof item.duration_ms === 'number' ? (
-          <span className="shrink-0 text-muted">{item.duration_ms}ms</span>
-        ) : null}
-      </button>
-
-      {open ? (
-        <div className="mt-1.5 max-w-full overflow-x-auto rounded-xl border border-borderline bg-sidebar p-2.5 font-mono text-[11px] text-ink">
-          <div className="mb-1 text-muted">Arguments</div>
-          <pre className="whitespace-pre-wrap break-words">
-            {JSON.stringify(item.args || {}, null, 2)}
-          </pre>
-          {item.summary ? (
-            <div className="mt-2 border-t border-borderline pt-1.5 text-muted">
-              Result: <span className={failed ? 'text-danger' : 'text-ink'}>{item.summary}</span>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+        <span className="truncate">{text}</span>
+      </div>
     </div>
   );
 }

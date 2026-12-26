@@ -82,7 +82,6 @@ export default function PreviewCard({
               <div className="truncate font-medium text-ink">
                 {item.quantity}x {item.name}
               </div>
-              <div className="font-mono text-[11px] text-muted">{item.dish_id}</div>
             </div>
             <span className="shrink-0 font-medium text-ink">Rs {item.line_total}</span>
           </li>

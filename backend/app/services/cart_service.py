@@ -137,16 +137,33 @@ async def add_to_cart(
     user: UserResponse,
     *,
     dish_id: str,
-    quantity: int,
+    quantity: int | None = None,
     mode: str = "add",
     replace_cart: bool = False,
+    replace_dish_id: str | None = None,
     diet: str | None = None,
     exclude_allergens: list[str] | None = None,
     max_total: int | None = None,
 ) -> CartResponse:
     if mode not in {"add", "set"}:
         raise AppError(ErrorCode.INVALID_INPUT, "mode must be 'add' or 'set'.", 400)
-    validate_quantity(quantity, allow_zero=(mode == "set"))
+
+    if replace_dish_id is not None:
+        if not isinstance(replace_dish_id, str) or not replace_dish_id.strip():
+            raise AppError(ErrorCode.INVALID_INPUT, "replace_dish_id must be a non-empty string.", 400)
+        replace_dish_id = replace_dish_id.strip()
+        if quantity is not None:
+            validate_quantity(quantity, allow_zero=False)
+        if replace_dish_id == dish_id:
+            raise AppError(
+                ErrorCode.INVALID_INPUT,
+                "Replacement dish must be different from the dish being replaced.",
+                400,
+            )
+    else:
+        if quantity is None:
+            quantity = 1
+        validate_quantity(quantity, allow_zero=(mode == "set"))
 
     existing_cart = await carts_repo.get_cart_by_user(db, user.id)
     existing_constraints = (existing_cart or {}).get("constraints") or {}
@@ -180,7 +197,7 @@ async def add_to_cart(
     qty_map: dict[str, int] = {it["dish_id"]: int(it["quantity"]) for it in existing_items}
 
     # Handle removal (mode="set", quantity=0)
-    if mode == "set" and quantity == 0:
+    if replace_dish_id is None and mode == "set" and quantity == 0:
         if not existing_rest_id or dish_id not in qty_map:
             raise AppError(ErrorCode.NOT_FOUND, "Dish not found in cart.", 404)
         del qty_map[dish_id]
@@ -214,8 +231,33 @@ async def add_to_cart(
             constraints=merged_constraints,
         )
 
+    # Atomic single-dish swap path (replace_dish_id)
+    if replace_dish_id is not None:
+        if not existing_rest_id or replace_dish_id not in qty_map:
+            raise AppError(ErrorCode.NOT_FOUND, "Dish to replace is not in your cart.", 404)
+        replacement_qty = qty_map[replace_dish_id] if quantity is None else quantity
+        validate_quantity(replacement_qty, allow_zero=False)
+
+        if existing_rest_id != target_rest["_id"]:
+            # Different restaurant: allow direct replacement ONLY if the cart holds just that one item.
+            if len(qty_map) > 1 and not replace_cart:
+                raise AppError(
+                    ErrorCode.CART_CONFLICT,
+                    "Cart contains other items from another restaurant. Ask the user before switching restaurants.",
+                )
+            candidate_qty_map = {dish_id: replacement_qty}
+        else:
+            # Same restaurant: atomically remove replace_dish_id and insert dish_id, keeping all other items.
+            candidate_qty_map = dict(qty_map)
+            del candidate_qty_map[replace_dish_id]
+            if dish_id in candidate_qty_map and mode == "add":
+                new_qty = candidate_qty_map[dish_id] + replacement_qty
+            else:
+                new_qty = replacement_qty
+            validate_quantity(new_qty, allow_zero=False)
+            candidate_qty_map[dish_id] = new_qty
     # Single-restaurant check
-    if existing_rest_id and existing_items and existing_rest_id != target_rest["_id"]:
+    elif existing_rest_id and existing_items and existing_rest_id != target_rest["_id"]:
         if not replace_cart:
             raise AppError(
                 ErrorCode.CART_CONFLICT,

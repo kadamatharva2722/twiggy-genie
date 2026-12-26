@@ -6,6 +6,9 @@ from pymongo import DESCENDING
 from pymongo.asynchronous.database import AsyncDatabase
 
 
+_UNSET: Any = object()
+
+
 async def create_conversation(
     db: AsyncDatabase,
     user_id: str,
@@ -27,6 +30,8 @@ async def create_conversation(
             "max_eta_minutes": None,
         },
         "pending_confirmation": None,
+        "pending_conflict": None,
+        "next_order": None,
         "created_at": now,
         "updated_at": now,
     }
@@ -62,17 +67,22 @@ async def update_conversation_state(
     messages: list[dict[str, Any]],
     saved_constraints: dict[str, Any],
     pending_confirmation: dict[str, Any] | None,
+    pending_conflict: Any = _UNSET,
+    next_order: Any = _UNSET,
 ) -> None:
+    update_doc: dict[str, Any] = {
+        "messages": messages,
+        "saved_constraints": saved_constraints,
+        "pending_confirmation": pending_confirmation,
+        "updated_at": datetime.now(timezone.utc),
+    }
+    if pending_conflict is not _UNSET:
+        update_doc["pending_conflict"] = pending_conflict
+    if next_order is not _UNSET:
+        update_doc["next_order"] = next_order
     await db["conversations"].update_one(
         {"_id": conversation_id, "user_id": user_id},
-        {
-            "$set": {
-                "messages": messages,
-                "saved_constraints": saved_constraints,
-                "pending_confirmation": pending_confirmation,
-                "updated_at": datetime.now(timezone.utc),
-            }
-        },
+        {"$set": update_doc},
     )
 
 

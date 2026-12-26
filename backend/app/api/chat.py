@@ -89,6 +89,8 @@ async def get_conversation(
             messages=doc.get("messages", []),
             saved_constraints=doc.get("saved_constraints", {}),
             pending_confirmation=doc.get("pending_confirmation"),
+            pending_conflict=doc.get("pending_conflict"),
+            next_order=doc.get("next_order"),
             created_at=doc["created_at"],
             updated_at=doc["updated_at"],
         )
