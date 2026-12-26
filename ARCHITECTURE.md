@@ -163,7 +163,8 @@ Every restaurant query applies `NO_DESCRIPTION_PROJECTION = {"description": 0}` 
 | `GET` | `/api/orders/{id}` | Cookie or Bearer | Track single order (owner-only). |
 | `POST` | `/api/orders/{id}/cancel` | Cookie or Bearer | Allowed only while `PLACED` or `ACCEPTED`. |
 | `POST` | `/api/chat` | Cookie or Bearer (rate-limited) | SSE stream (`token`, `tool_start`, `tool_end`, `cart`, `preview`, `order`, `error`, `done`). Validates `conversation_id` ownership before streaming. |
-| `GET/DELETE` | `/api/conversations[/{id}]` | Cookie or Bearer | Private per-user conversation history. |
+| `GET/DELETE` | `/api/conversations[/{id}]` | Cookie or Bearer | Private per-user conversation history (incl. `order_queue`). |
+| `DELETE` | `/api/conversations/{id}/queue/{restaurant_id}` | Cookie or Bearer | Removes a waiting restaurant from the conversation's queue (owner-only). |
 | `GET` | `/mcp` (`POST`/`DELETE`) | Bearer (`mcp`/`eval`) | Exact route (no `307` redirect). Stateless Streamable HTTP MCP server. |
 | `GET` | `/{full_path:path}` | Public | SPA fallback (`backend/static/index.html`); **never** catches `/api/*`, `/mcp`, `/docs`, `/redoc`, `/openapi.json`, `/assets/*`, missing files with extensions, or traversal paths (returns JSON `404`). |
 

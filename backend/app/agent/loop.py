@@ -28,12 +28,19 @@ from app.agent.mcp_client import (
 )
 from app.agent.prompts import build_system_prompt
 from app.agent.multi_order import (
+    MAX_WAITING_RESTAURANTS,
     conflict_suggestions,
+    enqueue_restaurant_item,
+    find_matching_queue_index,
     is_keep_cart,
     is_order_both,
     is_preview_request,
     match_replace_button,
     mentions_saved_next_order,
+    next_order_to_queue_entry,
+    normalize_queue,
+    queue_entry_to_next_order,
+    remove_dish_from_queue,
     snapshot_cart_as_next_order,
 )
 from app.agent.suggestions import (
@@ -289,7 +296,12 @@ async def stream_chat_turn(
     )
     pending: dict[str, Any] | None = conv.get("pending_confirmation")
     pending_conflict: dict[str, Any] | None = conv.get("pending_conflict")
-    next_order: dict[str, Any] | None = conv.get("next_order")
+    order_queue: list[dict[str, Any]] = normalize_queue(
+        conv.get("order_queue"), conv.get("next_order")
+    )
+    next_order: dict[str, Any] | None = (
+        queue_entry_to_next_order(order_queue[0]) if order_queue else None
+    )
 
     # Metrics for the 'done' event (used by evals)
     model_used = ""
@@ -424,6 +436,7 @@ async def stream_chat_turn(
                 po_data = parse_mcp_result(po_res)
                 dur_ms = int((time.monotonic() - t0) * 1000)
                 pending = None
+                promoted_preview: dict[str, Any] | None = None
                 if po_res.is_error:
                     yield _sse_event(
                         "tool_end",
@@ -444,21 +457,25 @@ async def stream_chat_turn(
                         f"for Rs {po_data['total']} (status: {po_data['status']}, ETA ~{po_data['eta_minutes']} min)."
                     )
 
-                    # Rule 2: if a second order from another restaurant was queued as next_order,
-                    # run normal safety checks, add it to the fresh cart, and show a NEW preview.
+                    # Rule 2 & 4: if waiting restaurants are queued in order_queue,
+                    # pop the first one, run normal safety checks, add all its dishes
+                    # to the fresh cart, and show a NEW preview CARD with Confirm and Cancel.
                     # NEVER place it without a new yes!
-                    if next_order is not None:
-                        queued = dict(next_order)
-                        next_order = None
+                    if order_queue:
+                        queued_entry = order_queue[0]
+                        order_queue = order_queue[1:]
+                        next_order = (
+                            queue_entry_to_next_order(order_queue[0]) if order_queue else None
+                        )
                         pending_conflict = None
-                        yield _sse_event("next_order", {"next_order": None})
+                        yield _sse_event("order_queue", {"order_queue": order_queue})
+                        yield _sse_event("next_order", {"next_order": next_order})
+
                         add_items = [
-                            {"dish_id": str(queued["dish_id"]), "quantity": int(queued["quantity"])}
+                            {"dish_id": str(it["dish_id"]), "quantity": int(it["quantity"])}
+                            for it in queued_entry.get("items") or []
                         ]
-                        for ex in queued.get("extra_items") or []:
-                            add_items.append(
-                                {"dish_id": str(ex["dish_id"]), "quantity": int(ex["quantity"])}
-                            )
+                        q_label = ", ".join(str(it["name"]) for it in queued_entry.get("items") or [])
 
                         queued_ok = True
                         queued_err_msg = ""
@@ -491,25 +508,33 @@ async def stream_chat_turn(
                             if p_res.is_error:
                                 yield _sse_event("tool_end", {"call_id": "tc_next_preview", "tool": "preview_order", "status": "error", "error_code": p_data.get("code"), "duration_ms": p_dur, "summary": p_data.get("message", "")})
                                 reply += (
-                                    f" Next up, I added {queued['name']} to your cart, but could not preview it: "
+                                    f" Next up, I added {q_label} to your cart, but could not preview it: "
                                     f"{p_data.get('message', 'Please check your cart.')}"
                                 )
                             else:
                                 new_hash = await _compute_live_cart_hash(db, user.id)
                                 pending = _make_pending_confirmation(p_data, new_hash or "")
+                                promoted_preview = p_data
                                 yield _sse_event("tool_end", {"call_id": "tc_next_preview", "tool": "preview_order", "status": "ok", "error_code": None, "duration_ms": p_dur, "summary": f"Rs {p_data.get('total', 0)}"})
                                 yield _sse_event("preview", p_data)
                                 reply += (
-                                    f" Next up, I added your saved order ({queued['name']}) and prepared a preview. "
+                                    f" Next up, I added your saved order ({q_label}) and prepared a preview. "
                                     + _format_preview_message(p_data)
                                 )
                         else:
                             reply += (
-                                f" However, I could not add your next order ({queued['name']}): "
+                                f" However, I could not add your next order ({q_label}): "
                                 f"{queued_err_msg}"
                             )
 
-            history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+            msg_doc: dict[str, Any] = {
+                "role": "assistant",
+                "content": reply,
+                "created_at": datetime.now(timezone.utc),
+            }
+            if promoted_preview is not None:
+                msg_doc["preview"] = promoted_preview
+            history.append(msg_doc)
             await conv_repo.update_conversation_state(
                 db,
                 user.id,
@@ -519,6 +544,7 @@ async def stream_chat_turn(
                 pending_confirmation=pending,
                 pending_conflict=pending_conflict,
                 next_order=next_order,
+                order_queue=order_queue,
             )
             yield _sse_event("suggestions", {"items": []})
             yield _sse_event("token", {"text": reply})
@@ -542,15 +568,19 @@ async def stream_chat_turn(
         want_keep_cart = is_keep_cart(message, pre_cart_items) and (
             pending_conflict is not None or bool(pre_cart_items)
         )
-        want_swap_next = (
-            next_order is not None
-            and not is_clear_yes(message)
-            and not want_order_both
-            and not want_keep_cart
-            and not replace_target
-            and not is_preview_request(message)
-            and mentions_saved_next_order(message, next_order)
+        want_swap_idx = (
+            find_matching_queue_index(message, order_queue)
+            if (
+                order_queue
+                and not is_clear_yes(message)
+                and not want_order_both
+                and not want_keep_cart
+                and not replace_target
+                and not is_preview_request(message)
+            )
+            else None
         )
+        want_swap_next = want_swap_idx is not None
         want_preview_now = is_preview_request(message)
 
         if want_order_both or want_keep_cart or replace_target or want_swap_next or want_preview_now:
@@ -558,13 +588,29 @@ async def stream_chat_turn(
             suggestions_out: list[str] = []
             need_preview = False
             preview_lead = ""
+            saved_preview_doc: dict[str, Any] | None = None
             async with open_mcp_session(target_mcp_url, raw_mcp_token) as session:
                 if want_order_both and pending_conflict is not None:
-                    next_order = dict(pending_conflict)
-                    pending_conflict = None
-                    yield _sse_event("next_order", {"next_order": next_order})
-                    preview_lead = "I'll place these one at a time."
-                    need_preview = True
+                    active_rest_id = str(pre_cart_doc["restaurant_id"]) if (pre_cart_doc and pre_cart_doc.get("items")) else None
+                    new_q, ok_q, reason_q = enqueue_restaurant_item(
+                        order_queue,
+                        active_restaurant_id=active_rest_id,
+                        item=pending_conflict,
+                    )
+                    if not ok_q and reason_q == "limit_reached":
+                        pending_conflict = None
+                        reply = (
+                            "You can have at most 3 restaurants queued at once (1 active and 2 waiting). "
+                            "Remove one first to add another."
+                        )
+                    else:
+                        order_queue = new_q
+                        next_order = queue_entry_to_next_order(order_queue[0]) if order_queue else None
+                        pending_conflict = None
+                        yield _sse_event("order_queue", {"order_queue": order_queue})
+                        yield _sse_event("next_order", {"next_order": next_order})
+                        preview_lead = "I'll place these one at a time."
+                        need_preview = True
 
                 elif want_keep_cart:
                     pending_conflict = None
@@ -595,17 +641,20 @@ async def stream_chat_turn(
                             f"{r_data.get('message', 'Your cart was left unchanged.')}"
                         )
                     else:
-                        if next_order and str(next_order.get("dish_id")) == str(c_item["dish_id"]):
-                            next_order = None
-                            yield _sse_event("next_order", {"next_order": None})
+                        order_queue = remove_dish_from_queue(order_queue, str(c_item["dish_id"]))
+                        next_order = queue_entry_to_next_order(order_queue[0]) if order_queue else None
                         pending_conflict = None
+                        yield _sse_event("order_queue", {"order_queue": order_queue})
+                        yield _sse_event("next_order", {"next_order": next_order})
                         yield _sse_event("tool_end", {"call_id": "tc_replace_conflict", "tool": "add_to_cart", "status": "ok", "error_code": None, "duration_ms": dur_r, "summary": f"total Rs {r_data.get('total', 0)}"})
                         yield _sse_event("cart", r_data)
                         preview_lead = f"Replaced your cart with {c_item['quantity']}x {c_item['name']}."
                         need_preview = True
 
-                elif (replace_target == "next_order" or want_swap_next) and next_order is not None:
-                    queued_in = dict(next_order)
+                elif (replace_target == "next_order" or want_swap_next) and order_queue:
+                    target_idx = want_swap_idx if want_swap_idx is not None else 0
+                    queued_entry = dict(order_queue[target_idx])
+                    queued_first_name = str(queued_entry["items"][0]["name"])
                     old_cart = await carts_repo.get_cart_by_user(db, user.id)
                     old_rest_name = ""
                     if old_cart and old_cart.get("restaurant_id"):
@@ -614,10 +663,13 @@ async def stream_chat_turn(
                     old_snapshot = snapshot_cart_as_next_order(old_cart, old_rest_name)
 
                     swap_items = [
-                        {"dish_id": str(queued_in["dish_id"]), "quantity": int(queued_in["quantity"]), "replace_cart": True}
+                        {
+                            "dish_id": str(it["dish_id"]),
+                            "quantity": int(it["quantity"]),
+                            **({"replace_cart": True} if idx == 0 else {}),
+                        }
+                        for idx, it in enumerate(queued_entry.get("items") or [])
                     ]
-                    for ex in queued_in.get("extra_items") or []:
-                        swap_items.append({"dish_id": str(ex["dish_id"]), "quantity": int(ex["quantity"])})
 
                     swap_ok = True
                     swap_err = ""
@@ -639,17 +691,24 @@ async def stream_chat_turn(
                         yield _sse_event("tool_end", {"call_id": f"tc_swap_first_{s_idx}", "tool": "add_to_cart", "status": "ok", "error_code": None, "duration_ms": dur_s, "summary": f"total Rs {s_data.get('total', 0)}"})
 
                     if swap_ok and last_swap_cart is not None:
-                        next_order = old_snapshot
+                        new_q = list(order_queue)
+                        if old_snapshot is not None:
+                            new_q[target_idx] = next_order_to_queue_entry(old_snapshot)
+                        else:
+                            new_q.pop(target_idx)
+                        order_queue = new_q
+                        next_order = queue_entry_to_next_order(order_queue[0]) if order_queue else None
                         pending_conflict = None
+                        yield _sse_event("order_queue", {"order_queue": order_queue})
                         yield _sse_event("next_order", {"next_order": next_order})
                         yield _sse_event("cart", last_swap_cart)
-                        old_label = f" and saved {old_snapshot['name']} as your next order" if old_snapshot else ""
-                        preview_lead = f"Switched! Putting {queued_in['name']} first{old_label}."
+                        old_label = f" and saved {old_snapshot['name']} in your queue" if old_snapshot else ""
+                        preview_lead = f"Switched! Putting {queued_first_name} first{old_label}."
                         need_preview = True
                     else:
                         reply = (
-                            f"I could not switch to {queued_in['name']}: {swap_err} "
-                            "Your cart and saved next order were left unchanged."
+                            f"I could not switch to {queued_first_name}: {swap_err} "
+                            "Your cart and waiting queue were left unchanged."
                         )
 
                 elif want_preview_now:
@@ -675,10 +734,18 @@ async def stream_chat_turn(
                             yield _sse_event("tool_end", {"call_id": "tc_direct_preview", "tool": "preview_order", "status": "ok", "error_code": None, "duration_ms": dur_p, "summary": f"Rs {p_data.get('total', 0)}"})
                             yield _sse_event("preview", p_data)
                             pending = _make_pending_confirmation(p_data, live_hash_p)
+                            saved_preview_doc = p_data
                             prefix = f"{preview_lead} " if preview_lead else ""
                             reply = prefix + _format_preview_message(p_data)
 
-            history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+            msg_doc_det: dict[str, Any] = {
+                "role": "assistant",
+                "content": reply,
+                "created_at": datetime.now(timezone.utc),
+            }
+            if saved_preview_doc is not None:
+                msg_doc_det["preview"] = saved_preview_doc
+            history.append(msg_doc_det)
             await conv_repo.update_conversation_state(
                 db,
                 user.id,
@@ -688,6 +755,7 @@ async def stream_chat_turn(
                 pending_confirmation=pending,
                 pending_conflict=pending_conflict,
                 next_order=next_order,
+                order_queue=order_queue,
             )
             yield _sse_event("suggestions", {"items": suggestions_out})
             yield _sse_event("token", {"text": reply})
@@ -1168,25 +1236,58 @@ async def stream_chat_turn(
                         yield _sse_event("tool_end", {"call_id": "tc_auto_preview", "tool": "preview_order", "status": "ok", "error_code": None, "duration_ms": dur_ms, "summary": f"Rs {p_data.get('total', 0)}"})
                         yield _sse_event("preview", p_data)
 
-            # If a restaurant conflict occurred and cart was not changed, return a clean
-            # code-built message and the exact state-built conflict reply buttons.
+            # If a restaurant conflict occurred and cart was not changed, enforce the
+            # 3-restaurant queue limit (1 active + 2 waiting) and build honest buttons.
             suggestions_out: list[str] = []
             if pending_conflict is not None and not cart_changed_in_turn and latest_preview is None:
                 c_doc_now = await carts_repo.get_cart_by_user(db, user.id)
                 cur_cart_items = list((c_doc_now or {}).get("items") or [])
+                cur_rest_id = str(c_doc_now["restaurant_id"]) if (c_doc_now and c_doc_now.get("restaurant_id")) else None
                 cur_items = ", ".join(
                     f"{it['quantity']}x {it['name']}" for it in cur_cart_items
                 )
                 cur_rest_name = ""
-                if c_doc_now and c_doc_now.get("restaurant_id"):
-                    cur_r = await restaurants_repo.get_restaurant_by_id(db, str(c_doc_now["restaurant_id"]))
+                if cur_rest_id:
+                    cur_r = await restaurants_repo.get_restaurant_by_id(db, cur_rest_id)
                     cur_rest_name = str((cur_r or {}).get("name", ""))
-                reply = (
-                    f"Your cart has {cur_items} from {cur_rest_name}. "
-                    f"{pending_conflict['name']} is from {pending_conflict['restaurant_name']}, "
-                    "and each order can only be from one restaurant. How would you like to proceed?"
+                conflict_rest_id = str(pending_conflict.get("restaurant_id", ""))
+                already_waiting = any(
+                    str(e.get("restaurant_id")) == conflict_rest_id for e in order_queue
                 )
-                suggestions_out = conflict_suggestions(pending_conflict, cur_cart_items)
+                if cur_rest_id and not already_waiting and len(order_queue) >= MAX_WAITING_RESTAURANTS:
+                    # 4th restaurant refused cleanly! Leave active cart and waiting queue unchanged.
+                    pending_conflict = None
+                    reply = (
+                        "You can have at most 3 restaurants at once (1 active and 2 waiting). "
+                        "Remove one first to add another."
+                    )
+                    suggestions_out = []
+                elif already_waiting:
+                    # Merge additional dishes from an already-waiting restaurant directly!
+                    merged_q, _, _ = enqueue_restaurant_item(
+                        order_queue,
+                        active_restaurant_id=cur_rest_id,
+                        item=pending_conflict,
+                    )
+                    order_queue = merged_q
+                    next_order = queue_entry_to_next_order(order_queue[0]) if order_queue else None
+                    added_name = pending_conflict["name"]
+                    added_rest = pending_conflict["restaurant_name"]
+                    pending_conflict = None
+                    yield _sse_event("order_queue", {"order_queue": order_queue})
+                    yield _sse_event("next_order", {"next_order": next_order})
+                    reply = (
+                        f"Added {added_name} to your waiting order from {added_rest} "
+                        f"(not placed yet). Your active cart still has {cur_items} from {cur_rest_name}."
+                    )
+                    suggestions_out = []
+                else:
+                    reply = (
+                        f"Your cart has {cur_items} from {cur_rest_name}. "
+                        f"{pending_conflict['name']} is from {pending_conflict['restaurant_name']}, "
+                        "and each order can only be from one restaurant. How would you like to proceed?"
+                    )
+                    suggestions_out = conflict_suggestions(pending_conflict, cur_cart_items)
             # If a preview succeeded during this turn, store it for the NEXT user message only
             # and emit a deterministic preview summary built strictly from tool data.
             elif latest_preview is not None:
@@ -1229,7 +1330,14 @@ async def stream_chat_turn(
         if not reply or not reply.strip():
             reply = "I couldn't complete a reply right now. Please try again."
 
-        history.append({"role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc)})
+        msg_doc_final: dict[str, Any] = {
+            "role": "assistant",
+            "content": reply,
+            "created_at": datetime.now(timezone.utc),
+        }
+        if latest_preview is not None and pending is not None:
+            msg_doc_final["preview"] = latest_preview
+        history.append(msg_doc_final)
         await conv_repo.update_conversation_state(
             db,
             user.id,
@@ -1239,6 +1347,7 @@ async def stream_chat_turn(
             pending_confirmation=pending,
             pending_conflict=pending_conflict,
             next_order=next_order,
+            order_queue=order_queue,
         )
         yield _sse_event("suggestions", {"items": suggestions_out})
         yield _sse_event("token", {"text": reply})

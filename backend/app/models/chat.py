@@ -30,9 +30,15 @@ class ConversationDetailResponse(BaseModel):
     pending_confirmation: dict[str, Any] | None = None
     pending_conflict: dict[str, Any] | None = None
     next_order: dict[str, Any] | None = None
+    order_queue: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
 
 class ConversationEnvelope(BaseModel):
     conversation: ConversationDetailResponse
+
+
+class QueueUpdateResponse(BaseModel):
+    order_queue: list[dict[str, Any]]
+    next_order: dict[str, Any] | None = None

@@ -37,7 +37,9 @@ export default function ChatPage({ user, onLogout }) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [pendingPreview, setPendingPreview] = useState(null);
-  const [nextOrder, setNextOrder] = useState(null);
+  const [orderQueue, setOrderQueue] = useState([]);
+  const [confirmClearAction, setConfirmClearAction] = useState(null); // { type: 'new_order' | 'delete', convId?: string }
+  const [queueNotice, setQueueNotice] = useState(null);
 
   const [cart, setCart] = useState(null);
   const [cartLoading, setCartLoading] = useState(true);
@@ -123,36 +125,54 @@ export default function ChatPage({ user, onLogout }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [sheetOpen]);
 
-  const handleNewOrder = () => {
-    if (sending) return;
+  const resetChatState = useCallback(() => {
     syncConversationId(null);
     setMessages([]);
     setPendingPreview(null);
-    setNextOrder(null);
+    setOrderQueue([]);
     setChatError(null);
     setLastRetryMessage(null);
+  }, []);
+
+  const hasActiveCartItems = Boolean(cart && !cart.is_empty && cart.items?.length > 0);
+
+  const handleNewOrder = () => {
+    if (sending) return;
+    if (hasActiveCartItems || orderQueue.length > 0) {
+      setConfirmClearAction({ type: 'new_order' });
+      return;
+    }
+    setQueueNotice(null);
+    resetChatState();
   };
 
   const handleSelectConversation = async (id) => {
     if (sending) return;
     setChatError(null);
+    setQueueNotice(null);
     setLastRetryMessage(null);
     try {
       const data = await api.getConversation(id);
       const conv = data.conversation;
       syncConversationId(conv.id);
+      const activeCid = conv.pending_confirmation?.confirmation_id || null;
       setMessages(
-        (conv.messages || []).map((m, idx) => ({
-          id: `hist_${idx}_${m.created_at || idx}`,
-          role: m.role,
-          content: m.content || '',
-          tools: [],
-          preview: null,
-          previewStatus: 'superseded',
-        })),
+        (conv.messages || []).map((m, idx) => {
+          const prev = m.preview || null;
+          const isActivePrev = Boolean(prev && activeCid && prev.confirmation_id === activeCid);
+          return {
+            id: `hist_${idx}_${m.created_at || idx}`,
+            role: m.role,
+            content: m.content || '',
+            tools: [],
+            preview: prev,
+            previewStatus: isActivePrev ? 'active' : prev ? 'superseded' : undefined,
+            suggestions: [],
+          };
+        }),
       );
       setPendingPreview(conv.pending_confirmation || null);
-      setNextOrder(conv.next_order || null);
+      setOrderQueue(Array.isArray(conv.order_queue) ? conv.order_queue : []);
       refreshCart();
     } catch (err) {
       setChatError({ code: err.code, message: err.message });
@@ -160,12 +180,42 @@ export default function ChatPage({ user, onLogout }) {
   };
 
   const handleDeleteConversation = async (id) => {
+    if (id === conversationIdRef.current && (hasActiveCartItems || orderQueue.length > 0)) {
+      setConfirmClearAction({ type: 'delete', convId: id });
+      return;
+    }
     try {
       await api.deleteConversation(id);
       if (id === conversationIdRef.current) {
-        handleNewOrder();
+        resetChatState();
       }
       refreshConversations();
+    } catch (err) {
+      setChatError({ code: err.code, message: err.message });
+    }
+  };
+
+  const executeClearChoice = async ({ clearCart }) => {
+    const action = confirmClearAction;
+    setConfirmClearAction(null);
+    if (!action) return;
+    try {
+      if (action.type === 'delete' && action.convId) {
+        await api.deleteConversation(action.convId);
+        refreshConversations();
+      }
+      if (clearCart) {
+        await api.clearCart();
+        setCart({ is_empty: true, items: [], total: 0 });
+        setQueueNotice(null);
+      } else if (hasActiveCartItems && cart?.restaurant_name) {
+        setQueueNotice(
+          `Your waiting queue was cleared. Your active cart from ${cart.restaurant_name} is still saved.`,
+        );
+      } else {
+        setQueueNotice(null);
+      }
+      resetChatState();
     } catch (err) {
       setChatError({ code: err.code, message: err.message });
     }
@@ -261,8 +311,13 @@ export default function ChatPage({ user, onLogout }) {
             } else if (eventName === 'cart') {
               setCart(payload);
               setCartError(null);
+            } else if (eventName === 'order_queue') {
+              setOrderQueue(Array.isArray(payload.order_queue) ? payload.order_queue : []);
             } else if (eventName === 'next_order') {
-              setNextOrder(payload.next_order || null);
+              // Legacy fallback event when order_queue isn't emitted separately.
+              if (!payload.next_order) {
+                setOrderQueue((prev) => (prev.length <= 1 ? [] : prev));
+              }
             } else if (eventName === 'suggestions') {
               const items = Array.isArray(payload.items) ? payload.items : [];
               setMessages((prev) =>
@@ -293,7 +348,7 @@ export default function ChatPage({ user, onLogout }) {
               setPendingPreview(null);
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.preview && m.previewStatus === 'active'
+                  m.id !== assistantMsgId && m.preview && m.previewStatus === 'active'
                     ? { ...m, previewStatus: 'confirmed' }
                     : m,
                 ),
@@ -418,6 +473,44 @@ export default function ChatPage({ user, onLogout }) {
     await handleUpdateQty(dishId, 0);
   };
 
+  const handleRemoveActiveCart = async () => {
+    setCartBusy(true);
+    setCartError(null);
+    try {
+      const updated = await api.clearCart();
+      setCart(updated);
+      setPendingPreview(null);
+      setQueueNotice(null);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.preview && m.previewStatus === 'active' ? { ...m, previewStatus: 'superseded' } : m,
+        ),
+      );
+    } catch (err) {
+      setCartError({ code: err.code, message: err.message });
+    } finally {
+      setCartBusy(false);
+    }
+  };
+
+  const handleRemoveQueued = async (restaurantId) => {
+    const cid = conversationIdRef.current;
+    if (!cid) {
+      setOrderQueue((prev) => prev.filter((e) => e.restaurant_id !== restaurantId));
+      return;
+    }
+    setCartBusy(true);
+    setCartError(null);
+    try {
+      const data = await api.removeQueuedRestaurant(cid, restaurantId);
+      setOrderQueue(Array.isArray(data.order_queue) ? data.order_queue : []);
+    } catch (err) {
+      setCartError({ code: err.code, message: err.message });
+    } finally {
+      setCartBusy(false);
+    }
+  };
+
   const handleCancelOrder = async (orderId) => {
     setCancellingId(orderId);
     setOrdersError(null);
@@ -484,12 +577,14 @@ export default function ChatPage({ user, onLogout }) {
         </h2>
         <CartPanel
           cart={cart}
-          nextOrder={nextOrder}
+          orderQueue={orderQueue}
           loading={cartLoading}
           busy={cartBusy || sending}
           error={cartError}
           onUpdateQty={handleUpdateQty}
           onRemoveItem={handleRemoveItem}
+          onRemoveActiveCart={handleRemoveActiveCart}
+          onRemoveQueued={handleRemoveQueued}
           onPreview={() => {
             setSheetOpen(false);
             sendMessage('preview my order');
@@ -530,6 +625,11 @@ export default function ChatPage({ user, onLogout }) {
         <main className="flex min-w-0 flex-1 flex-col">
           <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
             <div className="mx-auto w-full max-w-[740px]">
+              {queueNotice ? (
+                <div className="mb-4">
+                  <StatusBanner tone="warning" message={queueNotice} />
+                </div>
+              ) : null}
               {messages.length === 0 ? (
                 <div className="flex min-h-[55vh] flex-col items-center justify-center text-center">
                   <BrandMark className="h-11 w-11" />
@@ -683,7 +783,7 @@ export default function ChatPage({ user, onLogout }) {
             <span>
               Cart ({cartItemCount})
               {cart && !cart.is_empty ? ` · Rs ${cart.total}` : ''}
-              {cart?.eta_minutes ? ` · ~${cart.eta_minutes} min` : ''}
+              {orderQueue.length > 0 ? ` · ${orderQueue.length} waiting` : ''}
             </span>
             <span className="text-xs text-accent">
               {orders[0] && !isTerminalOrderStatus(orders[0].status) ? 'Track order' : 'View'}
@@ -724,6 +824,70 @@ export default function ChatPage({ user, onLogout }) {
               </button>
             </div>
             {railContent}
+          </div>
+        </div>
+      ) : null}
+      {/* Inline confirmation dialog for New order / Delete chat with active cart or queue */}
+      {confirmClearAction ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Clear waiting queue"
+        >
+          <button
+            type="button"
+            aria-label="Cancel dialog"
+            className="fixed inset-0 bg-ink/30"
+            onClick={() => setConfirmClearAction(null)}
+          />
+          <div className="relative z-10 w-full max-w-sm rounded-2xl border border-borderline bg-canvas p-5 shadow-sheet">
+            <h2 className="text-base font-semibold text-ink">
+              {confirmClearAction.type === 'delete' ? 'Delete this chat?' : 'Start a new order?'}
+            </h2>
+            <p className="mt-2 text-sm text-muted">
+              {orderQueue.length > 0
+                ? 'Your waiting queue will be cleared.'
+                : 'You still have items in your active cart.'}{' '}
+              {hasActiveCartItems
+                ? 'What would you like to do with your active cart?'
+                : 'Do you want to continue?'}
+            </p>
+            <div className="mt-4 flex flex-col gap-2">
+              {hasActiveCartItems ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => executeClearChoice({ clearCart: true })}
+                    className="w-full rounded-full bg-danger px-4 py-2 text-sm font-medium text-white hover:opacity-90"
+                  >
+                    Clear cart &amp; queue
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeClearChoice({ clearCart: false })}
+                    className="w-full rounded-full border border-borderline bg-canvas px-4 py-2 text-sm font-medium text-ink hover:bg-selected"
+                  >
+                    Keep cart, clear queue
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => executeClearChoice({ clearCart: false })}
+                  className="w-full rounded-full bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover"
+                >
+                  Clear queue &amp; continue
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setConfirmClearAction(null)}
+                className="w-full rounded-full px-4 py-2 text-sm font-medium text-muted hover:bg-selected"
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         </div>
       ) : null}

@@ -98,13 +98,13 @@ def test_ui_hides_dish_ids_shows_next_order_and_latest_only_buttons() -> None:
     assert re.search(r">\s*\{item\.dish_id\}\s*<", prev_src) is None
     assert "font-mono" not in cart_src
     assert "font-mono" not in prev_src
-    # Rule 3: Next order label in cart panel
-    assert "Next order:" in cart_src
-    assert "not placed yet" in cart_src
+    # Rule 3: Waiting cards in cart panel (case-insensitive "not placed yet")
+    assert "Waiting" in cart_src
+    assert "not placed yet" in cart_src.lower()
     # Rule 6: reply buttons only under latest message, and Confirm/Cancel remain
     assert "msg.id === latestMessageId" in chat_src
     assert "eventName === 'suggestions'" in chat_src
-    assert "eventName === 'next_order'" in chat_src
+    assert "eventName === 'order_queue'" in chat_src
     assert "onConfirm=" in prev_src or "onConfirm" in prev_src
     assert "onCancel" in prev_src
 

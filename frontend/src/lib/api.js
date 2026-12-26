@@ -97,4 +97,9 @@ export const api = {
     request(`/api/conversations/${encodeURIComponent(conversationId)}`),
   deleteConversation: (conversationId) =>
     request(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' }),
+  removeQueuedRestaurant: (conversationId, restaurantId) =>
+    request(
+      `/api/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(restaurantId)}`,
+      { method: 'DELETE' },
+    ),
 };

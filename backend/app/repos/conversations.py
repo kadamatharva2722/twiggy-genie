@@ -32,6 +32,7 @@ async def create_conversation(
         "pending_confirmation": None,
         "pending_conflict": None,
         "next_order": None,
+        "order_queue": [],
         "created_at": now,
         "updated_at": now,
     }
@@ -69,6 +70,7 @@ async def update_conversation_state(
     pending_confirmation: dict[str, Any] | None,
     pending_conflict: Any = _UNSET,
     next_order: Any = _UNSET,
+    order_queue: Any = _UNSET,
 ) -> None:
     update_doc: dict[str, Any] = {
         "messages": messages,
@@ -80,9 +82,31 @@ async def update_conversation_state(
         update_doc["pending_conflict"] = pending_conflict
     if next_order is not _UNSET:
         update_doc["next_order"] = next_order
+    if order_queue is not _UNSET:
+        update_doc["order_queue"] = order_queue
     await db["conversations"].update_one(
         {"_id": conversation_id, "user_id": user_id},
         {"$set": update_doc},
+    )
+
+
+async def update_conversation_queue(
+    db: AsyncDatabase,
+    user_id: str,
+    conversation_id: str,
+    *,
+    order_queue: list[dict[str, Any]],
+    next_order: dict[str, Any] | None,
+) -> None:
+    await db["conversations"].update_one(
+        {"_id": conversation_id, "user_id": user_id},
+        {
+            "$set": {
+                "order_queue": order_queue,
+                "next_order": next_order,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
     )
 
 

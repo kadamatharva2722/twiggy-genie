@@ -3,6 +3,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+MAX_WAITING_RESTAURANTS = 2
+MAX_TOTAL_RESTAURANTS = 3  # 1 active cart + 2 waiting restaurants
+
 _PREVIEW_PHRASES: frozenset[str] = frozenset(
     {
         "preview my order",
@@ -180,6 +183,174 @@ def mentions_saved_next_order(text: str, next_order: dict[str, Any] | None) -> b
         return True
     # Single distinctive word matching only when user message is short (e.g. "rice" / "dosa").
     return msg_toks <= name_toks and len(msg_toks) == 1
+
+
+def normalize_queue(
+    raw_queue: list[dict[str, Any]] | None,
+    legacy_next_order: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return clean queue entries [{restaurant_id, restaurant_name, items:[{dish_id,name,quantity}]}]."""
+    out: list[dict[str, Any]] = []
+    if isinstance(raw_queue, list) and raw_queue:
+        for entry in raw_queue:
+            if not isinstance(entry, dict) or not entry.get("restaurant_id"):
+                continue
+            items: list[dict[str, Any]] = []
+            for it in entry.get("items") or []:
+                if isinstance(it, dict) and it.get("dish_id"):
+                    items.append(
+                        {
+                            "dish_id": str(it["dish_id"]),
+                            "name": str(it.get("name", "")),
+                            "quantity": int(it.get("quantity", 1)),
+                        }
+                    )
+            if items:
+                out.append(
+                    {
+                        "restaurant_id": str(entry["restaurant_id"]),
+                        "restaurant_name": str(entry.get("restaurant_name", "")),
+                        "items": items,
+                    }
+                )
+        return out[:MAX_WAITING_RESTAURANTS]
+    if isinstance(legacy_next_order, dict) and legacy_next_order.get("restaurant_id"):
+        items = [
+            {
+                "dish_id": str(legacy_next_order["dish_id"]),
+                "name": str(legacy_next_order.get("name", "")),
+                "quantity": int(legacy_next_order.get("quantity", 1)),
+            }
+        ]
+        for ex in legacy_next_order.get("extra_items") or []:
+            if isinstance(ex, dict) and ex.get("dish_id"):
+                items.append(
+                    {
+                        "dish_id": str(ex["dish_id"]),
+                        "name": str(ex.get("name", "")),
+                        "quantity": int(ex.get("quantity", 1)),
+                    }
+                )
+        return [
+            {
+                "restaurant_id": str(legacy_next_order["restaurant_id"]),
+                "restaurant_name": str(legacy_next_order.get("restaurant_name", "")),
+                "items": items,
+            }
+        ]
+    return []
+
+
+def queue_entry_to_next_order(entry: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Convert a queue entry into the legacy next_order shape for backwards compatibility."""
+    if not entry or not entry.get("items"):
+        return None
+    items = list(entry["items"])
+    first = items[0]
+    out: dict[str, Any] = {
+        "dish_id": str(first["dish_id"]),
+        "name": str(first["name"]),
+        "quantity": int(first["quantity"]),
+        "restaurant_id": str(entry["restaurant_id"]),
+        "restaurant_name": str(entry.get("restaurant_name", "")),
+    }
+    if len(items) > 1:
+        out["extra_items"] = [
+            {"dish_id": str(it["dish_id"]), "name": str(it["name"]), "quantity": int(it["quantity"])}
+            for it in items[1:]
+        ]
+    return out
+
+
+def next_order_to_queue_entry(item: dict[str, Any]) -> dict[str, Any]:
+    """Convert a conflict/next_order dict into a normalized queue entry."""
+    items = [
+        {
+            "dish_id": str(item["dish_id"]),
+            "name": str(item.get("name", "")),
+            "quantity": int(item.get("quantity", 1)),
+        }
+    ]
+    for ex in item.get("extra_items") or []:
+        if isinstance(ex, dict) and ex.get("dish_id"):
+            items.append(
+                {
+                    "dish_id": str(ex["dish_id"]),
+                    "name": str(ex.get("name", "")),
+                    "quantity": int(ex.get("quantity", 1)),
+                }
+            )
+    return {
+        "restaurant_id": str(item["restaurant_id"]),
+        "restaurant_name": str(item.get("restaurant_name", "")),
+        "items": items,
+    }
+
+
+def enqueue_restaurant_item(
+    queue: list[dict[str, Any]],
+    *,
+    active_restaurant_id: str | None,
+    item: dict[str, Any],
+) -> tuple[list[dict[str, Any]], bool, str]:
+    """Add item to queue (max 3 total = 1 active + 2 waiting). Merges dishes from same waiting restaurant."""
+    rest_id = str(item["restaurant_id"])
+    new_dish_id = str(item["dish_id"])
+    new_qty = int(item.get("quantity", 1))
+    new_name = str(item.get("name", ""))
+
+    updated = [
+        {
+            "restaurant_id": str(e["restaurant_id"]),
+            "restaurant_name": str(e.get("restaurant_name", "")),
+            "items": [dict(it) for it in e.get("items") or []],
+        }
+        for e in queue
+    ]
+
+    for entry in updated:
+        if entry["restaurant_id"] == rest_id:
+            for existing in entry["items"]:
+                if existing["dish_id"] == new_dish_id:
+                    existing["quantity"] = min(50, int(existing["quantity"]) + new_qty)
+                    return updated, True, "merged"
+            entry["items"].append({"dish_id": new_dish_id, "name": new_name, "quantity": new_qty})
+            return updated, True, "merged"
+
+    # Count distinct waiting restaurants + active restaurant (must be <= 3 total, max 2 waiting).
+    max_waiting = MAX_WAITING_RESTAURANTS if active_restaurant_id else MAX_TOTAL_RESTAURANTS
+    if len(updated) >= max_waiting:
+        return queue, False, "limit_reached"
+
+    updated.append(next_order_to_queue_entry(item))
+    return updated, True, "queued"
+
+
+def remove_queue_restaurant(queue: list[dict[str, Any]], restaurant_id: str) -> list[dict[str, Any]]:
+    return [e for e in queue if str(e.get("restaurant_id")) != str(restaurant_id)]
+
+
+def remove_dish_from_queue(
+    queue: list[dict[str, Any]],
+    dish_id: str,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for entry in queue:
+        rem_items = [it for it in entry.get("items") or [] if str(it["dish_id"]) != str(dish_id)]
+        if rem_items:
+            out.append({**entry, "items": rem_items})
+    return out
+
+
+def find_matching_queue_index(text: str, queue: list[dict[str, Any]]) -> int | None:
+    """Return index of waiting entry whose dish name the user mentions, or None."""
+    if not queue or not text:
+        return None
+    for idx, entry in enumerate(queue):
+        for it in entry.get("items") or []:
+            if mentions_saved_next_order(text, {"name": it.get("name", "")}):
+                return idx
+    return None
 
 
 def snapshot_cart_as_next_order(
