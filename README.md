@@ -2,7 +2,7 @@
 
 Order food safely across 6 Indian cities from any AI assistant over remote MCP (`/mcp`, Streamable HTTP) or from Twiggy's own Genie web chat (`/api/chat`, SSE).
 
-- **Live URL:** `<your-vercel-url>` *(not recorded in repository files — replace with your deployed Vercel domain)*
+- **Live URL:** https://twiggy-genie-chi-two.vercel.app
 - **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Interview / Bug Notes:** [docs/walkthrough-notes.md](docs/walkthrough-notes.md)
 
@@ -77,8 +77,8 @@ cd backend
 | `GROQ_API_KEY` | Groq API key (optional at startup; required for `/api/chat`) |
 | `GROQ_PRIMARY_MODEL` | Primary Groq model ID |
 | `GROQ_FALLBACK_MODELS` | Comma-separated fallback model IDs for `429` handling |
-| `MCP_SERVER_URL` | `http://127.0.0.1:8000/mcp` locally; `https://<your-vercel-domain>/mcp` on Vercel |
-| `MCP_ALLOWED_HOSTS` | Allowed `Host` headers (include `<your-vercel-domain>` on Vercel) |
+| `MCP_SERVER_URL` | `http://127.0.0.1:8000/mcp` locally; `https://twiggy-genie-chi-two.vercel.app/mcp` on Vercel |
+| `MCP_ALLOWED_HOSTS` | Allowed `Host` headers (include `twiggy-genie-chi-two.vercel.app` on Vercel) |
 | `PUBLIC_BASE_URL` | Public deployment base URL |
 | `TRUSTED_PROXY_HOPS` | `0` locally; `1` on Vercel (rightmost trusted `X-Forwarded-For` hop) |
 | `SIM_SPEED` | Order status simulator speed multiplier (`> 0`; higher = faster) |
@@ -105,13 +105,14 @@ Remove-Item Env:MONGODB_URI, Env:MONGODB_DB_NAME
 
 ---
 
-## Getting a Test Token (`POST /api/eval/token`)
+## Test Logins & Eval Token
 
-Creates a fresh isolated user with a full profile (city centre coords, default address, `password_hash=null`) and returns `{"token": "..."}` usable as an MCP Bearer token and on `/api/chat`.
+- **Demo account:** email `____` password `____` *(fill in your demo credentials before sharing — do not commit real secrets)*
+- **Eval token (`POST /api/eval/token`):** creates a fresh isolated user with a full profile (city centre coords, default address, `password_hash=null`) and returns `{"token": "..."}` usable as an MCP Bearer token and on `/api/chat`.
 
 **curl:**
 ```bash
-curl -X POST https://<your-vercel-url>/api/eval/token \
+curl -X POST https://twiggy-genie-chi-two.vercel.app/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
@@ -119,7 +120,7 @@ curl -X POST https://<your-vercel-url>/api/eval/token \
 **PowerShell:**
 ```powershell
 $body = '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
-Invoke-RestMethod -Method Post -Uri "https://<your-vercel-url>/api/eval/token" -ContentType "application/json" -Body $body
+Invoke-RestMethod -Method Post -Uri "https://twiggy-genie-chi-two.vercel.app/api/eval/token" -ContentType "application/json" -Body $body
 ```
 
 ---
@@ -130,7 +131,7 @@ You can also generate and revoke personal `mcp` tokens from the **Connect AI app
 
 ### MCP Inspector
 - **Transport:** Streamable HTTP
-- **URL:** `https://<your-vercel-url>/mcp`
+- **URL:** `https://twiggy-genie-chi-two.vercel.app/mcp`
 - **Header:** `Authorization: Bearer <YOUR_TOKEN>`
 
 ### Claude Desktop
@@ -138,7 +139,7 @@ You can also generate and revoke personal `mcp` tokens from the **Connect AI app
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "https://<your-vercel-url>/mcp",
+      "url": "https://twiggy-genie-chi-two.vercel.app/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_TOKEN>"
       }
@@ -153,7 +154,7 @@ You can also generate and revoke personal `mcp` tokens from the **Connect AI app
   "mcpServers": {
     "twiggy-genie": {
       "type": "http",
-      "url": "https://<your-vercel-url>/mcp",
+      "url": "https://twiggy-genie-chi-two.vercel.app/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_TOKEN>"
       }
@@ -165,7 +166,7 @@ You can also generate and revoke personal `mcp` tokens from the **Connect AI app
 Smoke script:
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m scripts.mcp_smoke --url https://<your-vercel-url>/mcp --token <YOUR_TOKEN>
+.\.venv\Scripts\python.exe -m scripts.mcp_smoke --url https://twiggy-genie-chi-two.vercel.app/mcp --token <YOUR_TOKEN>
 ```
 
 ---
@@ -185,6 +186,34 @@ Computed directly from the tracked JSONL artifacts in `eval/results/` (code-only
 - 14 failed IDs in the first full run: `2, 9, 14, 16, 20, 21, 23, 27, 28, 30, 34, 35, 37, 40`.
 - 6 unsatisfiable intents verified honestly refusing with empty cart: `5, 6, 15, 20, 29, 34`.
 - Note: `eval/results/baseline_5.jsonl` is local/gitignored (not tracked).
+- **Important timing note:** The **reply buttons** (inline `SUGGESTIONS:` line + conflict actions) and **order queue** (`order_queue`, max 1 active + 2 waiting restaurants) were **added after the evals** above.
+
+---
+
+## Feature Status
+
+Checked directly against the implemented codebase:
+
+| ID | Feature | Status | Notes |
+|---|---|---|---|
+| **M1** | Auth, profile & data ownership | **Done** | Signup/login/logout/profile/MCP tokens, Argon2id passwords, SHA-256 opaque tokens with expiry checked in code, cross-user `404`. |
+| **M2** | Commerce API & order simulator | **Done** | City search, menu, single-restaurant cart, atomic `replace_dish_id` swap, ETA formula, `is_open` blocking, `CHECK_OPENING_HOURS` flag, simulator `30/60/180/360s * SIM_SPEED`, cancel only in `PLACED`/`ACCEPTED`. |
+| **M3** | Remote MCP server (`/mcp`) | **Done** | Stateless Streamable HTTP (`mcp==2.4.0`), Bearer `mcp`/`eval` tokens only, all 8 typed tools with strict types, `MCP_ALLOWED_HOSTS` protection. |
+| **M4** | Genie conversational agent | **Done** | Custom loop (7 tools only, never `place_order`), yes-gate + high-value 2nd yes, atomic swap, 3-restaurant queue, inline reply buttons, scope guard, Groq `429` fallback. |
+| **M5** | Code guardrails & injection defense | **Done** | Triple check at add/preview/place, diet matrix, 8 allergens incl. finfish regex, `description` stripped at DB projection across all 8 poisoned restaurants, unknown input rejection, qty 1–50 / 0 removes. |
+| **M6** | Eval script & results | **Done** | `eval/run_eval.py` against `twiggy_eval`, 40 intents, code-only scoring, resumable JSONL; first full run `26/40` / `0` violations, combined rerun `40/40` / `0` violations (labeled combined, not a fresh 40-intent run). |
+| **G1** | Streaming chat with visible tool trace | **Partial** | SSE endpoint and friendly loader/tick UI pills (`ToolTrace.jsx`) are implemented, but replies emit as a single `token` event per turn (not word-by-word) and raw tool names/args/timings/error codes are intentionally hidden. |
+| **G2** | "Your usual" memory | **Not done** | Cut for deadline scope. |
+| **G3** | Live order tracking | **Partial** | Live 5-second polling order status cards (with 5-step progress and cancel button) work inside Chat's right rail and mobile bottom sheet; no standalone `/orders` page. |
+| **B1** | Voice input | **Not done** | Cut for deadline scope. |
+| **B2** | Hinglish support | **Partial** | Handles common confirmations (`"haan"`) and spice keywords (`"teekha"`), plus prompt guidance; no dedicated Hinglish test suite or Hinglish browse-verb handling (e.g. `"dikhao"`). |
+| **B3** | Group orders | **Not done** | Explicitly out of scope. |
+
+---
+
+## AI Usage Log
+
+Antigravity wrote most of the code from my prompts; Claude helped with planning, prompts and debugging advice; Groq runs Genie. I reviewed plans, ran tests and evals, tested the UI and reported bugs.
 
 ---
 

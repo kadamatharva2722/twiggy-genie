@@ -252,7 +252,19 @@ Error codes: `ALLERGEN_BLOCKED`, `DIET_BLOCKED`, `RESTAURANT_CLOSED`, `OUT_OF_CI
 
 ---
 
-## 10. Known Limits
+## 10. Trade-offs
+
+| Decision | Why We Chose It | What We Gave Up |
+|---|---|---|
+| **Own agent loop vs LangChain** | Full control over the 7-tool allowlist (physically excluding `place_order`), deterministic `yes` gate, single-call `SUGGESTIONS:` stripping, constraint injection, Groq `429` fallback, and easy debugging in ~1 file. | Re-implemented small loop plumbing (tool-call dispatch, history trimming, retries) instead of reusing framework adapters. |
+| **MongoDB transactions** | Atomic `place_order` consumes `confirmation_id`, inserts `orders`, and clears `carts` together — eliminating double-order race conditions and partial writes (losers cleanly receive `CONFIRMATION_INVALID`). | Requires a replica set (local `rs0` in dev or Atlas in production) and careful conflict retry/error mapping. |
+| **One restaurant per cart + waiting queue** | Keeps ETA, delivery address, restaurant-open checks, `cart_hash`, and single-use `confirmation_id` simple and airtight while still letting users ask for up to 3 restaurants (1 active + 2 waiting) placed one by one with a fresh preview and `yes` each time. | Cannot check out multiple restaurants in a single payment/click; waiting entries must be re-validated when promoted. |
+| **Opaque hashed tokens vs OAuth** | Fast, revocable per-user tokens (`secrets.token_urlsafe` + SHA-256 hash) work immediately in Claude Desktop, Cursor, MCP Inspector, and `POST /api/eval/token` without standing up a full OAuth authorization server. | External MCP clients must paste a static Bearer token manually; no automatic OAuth consent UI or fine-grained refresh-token dance. |
+| **In-memory rate limits on Vercel** | Zero extra infrastructure or paid Redis dependency for a single-project free-tier deployment. | Counters live per serverless instance, reset on cold starts, and do not coordinate across concurrent instances. |
+
+---
+
+## 11. Known Limits
 
 1. **External MCP cannot prove human consent:** Over `/mcp` directly, the server proves `preview_order` occurred within 5 minutes for the exact cart and user (and `confirm_high_value=true` above Rs 2000), not that a human clicked "yes" inside Claude Desktop or Cursor. Inside Genie web chat, Python enforces turn-by-turn confirmation.
 2. **In-memory rate limits on Vercel:** `rate_limit.py` stores sliding-window counters per serverless instance — they reset on cold starts and are not shared across concurrent instances.
